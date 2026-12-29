@@ -120,7 +120,7 @@ named)
         exit 1
         ;;
     "taken "*) printf '{"v": 1, "agent_mail": "2.6.0", "name": "%s", "host": "hera", "by": null, "taken": null}\n' "$2" ;;
-    "subscribe "* | "unsubscribe "*) echo done ;;
+    "subscribe "* | "unsubscribe "*) echo "done" ;;
     "watch --doorbell") sleep 30 ;;
     "read "*) printf '{"v": 1, "agent_mail": "2.6.0", "name": "%s", "bytes": 0, "items": 0, "more": 0}\n' "$2" ;;
     *)
