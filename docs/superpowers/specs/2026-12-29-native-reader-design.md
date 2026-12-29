@@ -100,7 +100,8 @@ nothing; the extension used to report that as "no mailbox name".
 
 ## Calls made
 
-- The delivery is displayed (collapsed to its list line, expandable), since it
-  replaces the visible `receive` result; the old wake banner stayed hidden.
+- The delivery is displayed as one dim line of counts (John, 2026-12-29: a
+  column of `receive` calls in the chat is what he never wants to see again);
+  Pi's expand key shows the whole message. The old wake banner stayed hidden.
 - `/mail pause` stops wakes only; a turn John starts still gets its mail.
 - A turn start delivers held channel posts too, as the model's `receive` did.

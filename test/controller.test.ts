@@ -1056,7 +1056,7 @@ describe("/mailbox: the join line, wired by the extension", () => {
 });
 
 describe("the extension as the reader (agent-mail 2.6)", () => {
-  const READ = ["read", "pi", "--handover", "--session", "4242"];
+  const READ = ["read", "pi", "--handover", "--max-bytes", "24000", "--session", "4242"];
   const BODY = "agent-mail [3f9a1c2e]: 1 item(s) for pi (bound name pi@hera): direct pi_x\n=== agent-mail [3f9a1c2e]: begin 1/1 direct id=pi_x from=nix (asserted) copy=/m/.pi-read/pi_x.txt ===\nhello\n=== agent-mail [3f9a1c2e]: end 1/1 ===\n";
   const status26 = (change: Record<string, unknown> = {}) => status({ agent_mail: "2.6.0", ...change });
   /** A session on agent-mail 2.6; `waiting` decides what pending says waits. */

@@ -184,6 +184,16 @@ export function renderDetails(view: View, doorbell: string, wake: string): strin
   }
 }
 
+/**
+ * The one line John sees for a delivery in the chat: the validated name and two counts, never
+ * any of the mail's own text. KEY is Pi's expand key, when it is known.
+ */
+export function deliveryLine(name: string, items: number, more: number, key: string | null): string {
+  const what = items > 0 ? `${items} item${items === 1 ? "" : "s"}` : "a notice";
+  const rest = more > 0 ? `, ${more} more to follow` : "";
+  return `${ENVELOPE} agent-mail: ${what} delivered to ${name}${rest}${key ? ` (${key} to expand)` : ""}`;
+}
+
 /** The fixed notice that wakes the agent; only the validated name, counts and tool hint vary. */
 export function wakeText(name: string, direct: number, channel: number, hint: string | null): string {
   return (

@@ -11,7 +11,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 
 import { type Config, Controller, type Deps, type ProcessSlot } from "./controller.ts";
 import { handoverAgentMail, runAgentMail, sessionEnvironment, startDoorbell } from "./process.ts";
-import type { Theme } from "./render.ts";
+import { deliveryLine, type Theme } from "./render.ts";
 import { guardBash } from "./tools.ts";
 
 export interface AgentMailOptions {
@@ -147,6 +147,43 @@ export function createAgentMailExtension(options: AgentMailOptions = {}): (pi: E
     // separate dispatches that can arrive out of order, so the hold also lifts when John
     // types and when Pi settles, rather than counting and sticking.
     let promptOpen = false;
+
+    // A delivery is drawn as one line, so that mail never fills the chat; with Pi's expand key
+    // the renderer steps aside and Pi draws the whole message. Other messages of this type (the
+    // /mailbox hand-over) are drawn by Pi as they are. It builds its own one-line component, so
+    // the extension imports nothing at run time.
+    (pi as unknown as { registerMessageRenderer?: (type: string, renderer: unknown) => void }).registerMessageRenderer?.(
+      MESSAGE_TYPE,
+      (
+        message: { details?: { name?: unknown; items?: unknown; more?: unknown } },
+        view: { expanded?: boolean; outputPad?: number; keyText?: (binding: string) => string },
+        theme: Theme,
+      ) => {
+        try {
+          const details = message.details;
+          if (view.expanded || !details || typeof details.name !== "string" || typeof details.items !== "number") return undefined;
+          let key: string | null = null;
+          try {
+            key = view.keyText?.("app.tools.expand") || null;
+          } catch {
+            key = null;
+          }
+          const text = deliveryLine(details.name, details.items, typeof details.more === "number" ? details.more : 0, key);
+          const pad = " ".repeat(Math.max(0, view.outputPad ?? 1));
+          return {
+            // Two columns to spare: the envelope may be drawn wide.
+            render: (width: number) => {
+              const room = Math.max(0, width - pad.length - 2);
+              const shown = [...text].length <= room ? text : room === 0 ? "" : `${[...text].slice(0, room - 1).join("")}…`;
+              return [pad + theme.fg("dim", shown)];
+            },
+            invalidate() {},
+          };
+        } catch {
+          return undefined;
+        }
+      },
+    );
 
     // agent-mail's rule, in every mode: never pipe read or watch into a cutter. And where the
     // extension reads the mail, the model's own receive stops here, before the MCP server.

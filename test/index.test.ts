@@ -31,9 +31,13 @@ function fakePi() {
   const commands = new Map<string, any>();
   const sent: Array<{ message: any; options: any }> = [];
   const entries: Array<{ customType: string; data: any }> = [];
+  const renderers = new Map<string, any>();
   const pi = {
     appendEntry(customType: string, data: any) {
       entries.push({ customType, data });
+    },
+    registerMessageRenderer(customType: string, renderer: any) {
+      renderers.set(customType, renderer);
     },
     on(event: string, handler: Handler) {
       handlers.set(event, [...(handlers.get(event) ?? []), handler]);
@@ -55,6 +59,7 @@ function fakePi() {
     commands,
     sent,
     entries,
+    renderers,
     emit(event: string, payload: unknown, ctx: unknown) {
       return (handlers.get(event) ?? []).map((handler) => handler(payload, ctx));
     },
@@ -130,6 +135,40 @@ describe("registration", () => {
     expect(f.commands.get("mailbox-check").description).toContain("at most once every TIME");
     expect(f.commands.get("mailbox").description).toContain("/mailbox [NAME] [+topic");
     expect(f.sent).toEqual([]);
+  });
+});
+
+describe("how a delivery is drawn", () => {
+  const theme = { fg: (color: string, text: string) => `<${color}>${text}</${color}>` };
+  const delivery = { customType: "agent-mail", content: "agent-mail: mail for pi…\nPEER TEXT", details: { name: "pi", direct: 0, channel: 0, digest: "", items: 2, more: 1 } };
+  const view = { expanded: false, outputPad: 1, keyText: () => "ctrl+o" };
+
+  test("collapsed, a delivery is one line of counts with none of the mail's text", () => {
+    const f = fakePi();
+    createAgentMailExtension({ bin: FAKE })(f.pi as any);
+    const component = f.renderers.get("agent-mail")(delivery, view, theme);
+    expect(component.render(120)).toEqual([" <dim>✉ agent-mail: 2 items delivered to pi, 1 more to follow (ctrl+o to expand)</dim>"]);
+    const narrow = component.render(30)[0] as string;
+    expect(narrow).toBe(" <dim>✉ agent-mail: 2 items deli…</dim>");
+    expect(component.render(2)).toEqual([" <dim></dim>"]);
+    component.invalidate();
+  });
+
+  test("expanded, and for any other message of the extension, Pi draws the message itself", () => {
+    const f = fakePi();
+    createAgentMailExtension({ bin: FAKE })(f.pi as any);
+    const renderer = f.renderers.get("agent-mail");
+    expect(renderer(delivery, { ...view, expanded: true }, theme)).toBeUndefined();
+    const handOver = { customType: "agent-mail", content: "agent-mail: John ran /mailbox for pi…", details: { name: "pi", direct: 0, channel: 0, digest: "" } };
+    expect(renderer(handOver, view, theme)).toBeUndefined();
+    expect(renderer({ customType: "agent-mail", content: "x" }, view, theme)).toBeUndefined();
+  });
+
+  test("a Pi without message renderers still loads the extension", () => {
+    const f = fakePi();
+    delete (f.pi as any).registerMessageRenderer;
+    createAgentMailExtension({ bin: FAKE })(f.pi as any);
+    expect(f.commands.has("mail")).toBe(true);
   });
 });
 

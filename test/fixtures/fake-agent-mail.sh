@@ -75,7 +75,7 @@ pi26)
         if [ -n "$FAKE_RING" ]; then printf '%s\n' "$RING"; fi
         sleep 30
         ;;
-    "read pi --handover --session "*)
+    "read pi --handover --max-bytes 24000 --session "*)
         if [ ! -e "$FAKE_MAIL" ]; then
             printf '%s\n' '{"v": 1, "agent_mail": "2.6.0", "name": "pi", "bytes": 0, "items": 0, "more": 0}'
             exit 0

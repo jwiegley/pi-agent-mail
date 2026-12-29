@@ -106,6 +106,8 @@ export const MAILBOX_USAGE = "usage: /mailbox [NAME] [+topic | ++topic | !+topic
 const SPEC_RE = /^(!?)(\+\+?)([a-z0-9](?:[a-z0-9.]|-(?!-))*)$/;
 /** agent-mail's exit status when another process holds the name's reader lock. */
 const NOT_READER = 4;
+/** agent-mail's largest --max-bytes. */
+const READ_MAX_BYTES = 24_000;
 const NO_NAME = "no mailbox name for this session";
 const NAME_HINT = "name this session: /mailbox NAME [+topic ...]";
 export const RECEIVE_BLOCKED =
@@ -646,6 +648,14 @@ export class Controller {
     return next;
   }
 
+  /**
+   * One handover read of NAME's mail, with the largest batch agent-mail allows: nothing cuts a
+   * custom message short as a harness cuts tool output, and a backlog then takes fewer turns.
+   */
+  private readArgs(name: string): string[] {
+    return ["read", name, "--handover", "--max-bytes", String(READ_MAX_BYTES), "--session", String(this.deps.pid)];
+  }
+
   private describeHandover(h: Extract<Handover, { kind: "failed" }>): string {
     if (h.reason) return h.reason;
     if (h.result.code === NOT_READER) return `another session holds ${this.name ?? "this name"}'s reader lock, or its turn (${LOG_HINT})`;
@@ -669,7 +679,7 @@ export class Controller {
           this.deferred = true;
           return "busy";
         }
-        const h = await this.deps.handover(["read", this.name, "--handover", "--session", String(this.deps.pid)]);
+        const h = await this.deps.handover(this.readArgs(this.name));
         if (this.stopped) {
           if (h.kind === "delivery") await h.refuse();
           return "failed";
@@ -757,7 +767,7 @@ export class Controller {
         this.lastFailure = null;
         this.render();
         if (status.direct === 0 && status.broadcast === 0 && !status.channels.some((c) => c.unread > 0 && !c.missing)) return null;
-        const h = await this.deps.handover(["read", name, "--handover", "--session", String(this.deps.pid)]);
+        const h = await this.deps.handover(this.readArgs(name));
         if (this.stopped) {
           if (h.kind === "delivery") await h.refuse();
           return null;
