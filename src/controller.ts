@@ -6,10 +6,25 @@
 // mailbox name, no agent-mail), error (agent-mail answered with a failure;
 // probed again on the timer), full (agent-mail 2.3+: JSON status), legacy
 // (agent-mail 2.2: doorbell lines only).
+//
+// With agent-mail 2.6 or later the extension is the session's reader
+// ("native"): it takes each delivery from `agent-mail read --handover` and
+// puts it into the session itself, and the model never calls receive. With
+// an older agent-mail it only rings, and its notice names the receive tool.
 
-import { cleanText, parseRingLine, parseStatus, type MailStatus, type Ring, type StatusResult } from "./contract.ts";
-import type { DoorbellHandle, RunResult } from "./process.ts";
-import { type Flags, renderDetails, renderStatus, type Theme, type View, wakeText } from "./render.ts";
+import {
+  cleanText,
+  isMailName,
+  parseRingLine,
+  parseStatus,
+  parseTaken,
+  versionAtLeast,
+  type MailStatus,
+  type Ring,
+  type StatusResult,
+} from "./contract.ts";
+import type { DoorbellHandle, Handover, RunResult } from "./process.ts";
+import { deliveryText, type Flags, renderDetails, renderStatus, type Theme, type View, wakeText } from "./render.ts";
 import { type AgentMailOp, classifyCall, receiveHint, toolsHint } from "./tools.ts";
 
 export interface WakeDetails {
@@ -17,6 +32,15 @@ export interface WakeDetails {
   direct: number;
   channel: number;
   digest: string;
+  /** A delivery the extension read itself: how many items it holds and how many more wait. */
+  items?: number;
+  more?: number;
+}
+
+/** A delivery for the run that is starting, as before_agent_start hands it to Pi. */
+export interface TurnDelivery {
+  text: string;
+  details: WakeDetails;
 }
 
 /** What one runtime hands the next in the same Pi process (after /new, /resume, /fork, /reload). */
@@ -38,8 +62,14 @@ export interface ProcessSlot {
 
 export interface Deps {
   slot: ProcessSlot;
-  run(args: readonly string[]): Promise<RunResult>;
-  startDoorbell(onLine: (line: string) => void, onExit: (code: number | null, signal: string | null) => void): DoorbellHandle;
+  /** Pi's own process: the session that agent-mail's reader lock belongs to. */
+  pid: number;
+  /** UNBOUND: without the name that bindName gave, to ask what agent-mail itself finds. */
+  run(args: readonly string[], unbound?: boolean): Promise<RunResult>;
+  /** One `agent-mail read NAME --handover` run. */
+  handover(args: readonly string[]): Promise<Handover>;
+  /** HOLD: the doorbell keeps the name's reader lock for this Pi (agent-mail 2.6). */
+  startDoorbell(onLine: (line: string) => void, onExit: (code: number | null, signal: string | null) => void, hold: boolean): DoorbellHandle;
   now(): number;
   setTimeout(fn: () => void, ms: number): unknown;
   clearTimeout(handle: unknown): void;
@@ -48,6 +78,15 @@ export interface Deps {
   isIdle(): boolean;
   /** Whether agent-mail's environment holds any source of a session name. */
   hasNameSource(): boolean;
+  /**
+   * Bind NAME as this Pi process's mailbox name (AGENT_MAIL_NAME, which agent-mail's runs and
+   * the session's MCP server both read); null takes a binding made here away again.
+   */
+  bindName(name: string | null): void;
+  /** The name /mailbox bound in this Pi session earlier, as the session keeps it; null for none. */
+  storedName(): string | null;
+  /** Keep NAME in the Pi session, so a reload, a resume or a restart binds it again. */
+  storeName(name: string): void;
   toolNames(): readonly string[];
   sendWake(text: string, message: { display: boolean; details: WakeDetails }): void;
   setStatus(text: string | undefined): void;
@@ -67,6 +106,12 @@ export const MAILBOX_USAGE = "usage: /mailbox [NAME] [+topic | ++topic | !+topic
 const SPEC_RE = /^(!?)(\+\+?)([a-z0-9](?:[a-z0-9.]|-(?!-))*)$/;
 /** agent-mail's exit status when another process holds the name's reader lock. */
 const NOT_READER = 4;
+const NO_NAME = "no mailbox name for this session";
+const NAME_HINT = "name this session: /mailbox NAME [+topic ...]";
+export const RECEIVE_BLOCKED =
+  "agent-mail: receive was not called. In this Pi session the pi-agent-mail extension reads the session's mail and puts each " +
+  "delivery into the session itself, when Pi is idle and at the start of each turn, so nothing waits that you were not given. " +
+  "Never call receive here. To see a delivery again, call reread.";
 const LOCK_RETRIES = 4;
 const LOCK_RETRY_MS = 500;
 
@@ -138,6 +183,21 @@ export class Controller {
   private reason = "not started";
   private problem: string | null = null;
   private name: string | null = null;
+  /** True when inactive because agent-mail found no usable name; problem then holds its words. */
+  private noIdentity = false;
+  /** The name /mailbox bound here, or the session's stored one; null when agent-mail found its own. */
+  private bound: string | null = null;
+  /** agent-mail 2.6 or later: the extension reads the mail, and the model never calls receive. */
+  private native = false;
+  /** One read at a time: a ring's delivery and a turn's never overlap. */
+  private reading: Promise<unknown> = Promise.resolve();
+  /** A delivery handed to a starting run, committed once that run starts. */
+  private pendingTake: Extract<Handover, { kind: "delivery" }> | null = null;
+  /** The agent called an agent-mail tool in this runtime: its MCP server is running. */
+  private serverSeen = false;
+  private bellRefused = false;
+  /** Why the last read delivered nothing; a refresh of the light does not clear it, the next good read does. */
+  private readProblem: string | null = null;
   private status: MailStatus | null = null;
   private ring: Ring | null = null;
   private stale = false;
@@ -198,7 +258,7 @@ export class Controller {
     }
     this.allowed = true;
     try {
-      await this.probe();
+      await this.probeBound();
     } catch (error) {
       if (!this.stopped) this.becomeError("internal error", cleanText(String(error), 160));
     }
@@ -221,6 +281,9 @@ export class Controller {
     this.bellGen++;
     this.bell?.stop();
     this.bell = null;
+    const pending = this.pendingTake;
+    this.pendingTake = null;
+    if (pending) void pending.refuse();
     this.clearInterval();
     if (this.cooldownTimer !== null) this.deps.clearTimeout(this.cooldownTimer);
     this.cooldownTimer = null;
@@ -228,7 +291,7 @@ export class Controller {
   }
 
   view(): View {
-    const flags: Flags = { wakeOff: !this.wakeOn, doorbellStopped: this.bellState.startsWith("stopped"), stale: this.stale };
+    const flags: Flags = { wakeOff: !this.wakeOn, doorbellStopped: this.bellState.startsWith("stopped"), stale: this.stale || this.readProblem !== null };
     switch (this.mode) {
       case "full":
         return { mode: "full", status: this.status as MailStatus, flags };
@@ -293,9 +356,9 @@ export class Controller {
    * cannot start agent-mail at all means it is not installed; while retrying, a failed start
    * (a link replaced by a switch, no file descriptors) is one more failure to retry.
    */
-  private async probe(): Promise<void> {
+  private async probe(unbound = false): Promise<void> {
     const first = this.mode === "off" || this.mode === "inactive";
-    const result = await this.deps.run(["pending", "--format", "json"]);
+    const result = await this.deps.run(["pending", "--format", "json"], unbound);
     if (this.stopped) return;
     if (result.spawnError) {
       const why = describeFailure(result, null);
@@ -303,7 +366,7 @@ export class Controller {
     }
     const parsed = result.timedOut || result.truncated ? null : parseStatus(result.stdout);
     if (parsed?.kind === "ok" && result.code === 0) return this.becomeFull(parsed.status);
-    if (parsed?.kind === "error" && parsed.error === "no_identity") return this.becomeInactive("no mailbox name for this session");
+    if (parsed?.kind === "error" && parsed.error === "no_identity") return this.becomeNameless(parsed.problem);
     if (parsed?.kind === "error") {
       this.name = parsed.name;
       return this.becomeError(parsed.error.replace(/_/g, " "), parsed.problem);
@@ -311,10 +374,52 @@ export class Controller {
     if (result.code === 2 && result.stdout.trim() === "") {
       // agent-mail 2.2 cannot say whether this session has a name; the doorbell would fail on
       // none, so a session without any name source stays silent, as it does on 2.3.
-      if (!this.deps.hasNameSource()) return this.becomeInactive("no mailbox name for this session");
+      if (!this.deps.hasNameSource()) return this.becomeNameless(null);
       return this.becomeLegacy();
     }
     return this.becomeError("no usable answer", describeFailure(result, parsed));
+  }
+
+  /**
+   * The probe for a session that may carry a name from /mailbox (the Pi session keeps it).
+   * agent-mail is asked without that name first, so a title that has become usable since wins;
+   * only when it finds none is the kept name bound again, and only while no other session on this
+   * host uses it (a copy of this Pi session, say). The binding of an earlier runtime in this
+   * process stays in place meanwhile, so the session's MCP server never starts without it.
+   */
+  private async probeBound(): Promise<void> {
+    const kept = this.deps.storedName();
+    const stored = kept !== null && isMailName(kept) ? kept : null;
+    if (stored === null) {
+      this.deps.bindName(null);
+      this.bound = null;
+      return this.probe();
+    }
+    await this.probe(true);
+    if (this.stopped) return;
+    if (this.mode !== "inactive" || !this.noIdentity) {
+      this.deps.bindName(null);
+      this.bound = null;
+      return;
+    }
+    const said = this.problem;
+    const unbind = (problem: string | null) => {
+      this.deps.bindName(null);
+      this.bound = null;
+      if (this.mode === "inactive") this.problem = problem;
+    };
+    const result = await this.deps.run(["taken", stored, "--parent", String(this.deps.pid)], true);
+    if (this.stopped) return;
+    const taken = result.spawnError || result.timedOut || result.truncated ? null : parseTaken(result.stdout);
+    if (taken === null || taken.kind === "invalid" || taken.kind === "error") return unbind(said);
+    if (taken.kind === "taken" && taken.by !== "host") {
+      return unbind(`the name ${stored}, which /mailbox gave this Pi session, is in use now: ${taken.why}`);
+    }
+    this.deps.bindName(stored);
+    this.bound = stored;
+    await this.probe();
+    if (this.stopped || this.mode === "full" || this.mode === "legacy" || this.mode === "error") return;
+    unbind(said);
   }
 
   private async refreshFull(): Promise<void> {
@@ -364,6 +469,8 @@ export class Controller {
     this.status = status;
     this.stale = false;
     this.problem = null;
+    this.noIdentity = false;
+    this.native = versionAtLeast(status.agentMail, 2, 6);
     if (first) this.startBell();
     this.takeOwed();
     this.ensureInterval();
@@ -373,6 +480,8 @@ export class Controller {
   private becomeLegacy(): void {
     this.mode = "legacy";
     this.problem = null;
+    this.noIdentity = false;
+    this.native = false;
     if (this.name === null) this.name = this.carriedName;
     this.carriedName = null;
     this.startBell();
@@ -399,8 +508,17 @@ export class Controller {
   private becomeInactive(reason: string): void {
     this.mode = "inactive";
     this.reason = reason;
+    this.noIdentity = false;
+    this.native = false;
     this.clearInterval();
     this.render();
+  }
+
+  /** Inactive because no name binds: PROBLEM is what agent-mail said of it, when it said anything. */
+  private becomeNameless(problem: string | null): void {
+    this.becomeInactive(NO_NAME);
+    this.noIdentity = true;
+    this.problem = problem;
   }
 
   private ensureInterval(): void {
@@ -410,7 +528,10 @@ export class Controller {
   /** The refresh timer: the light, then any deferred wake while Pi is idle. */
   private async tick(): Promise<void> {
     await this.refresh();
-    if (!this.stopped && this.deferred && this.deps.isIdle()) await this.recheck();
+    if (this.stopped) return;
+    // A doorbell that found the reader lock held by another session tries again: the holder may have gone.
+    if (this.bellRefused && this.bell === null && (this.mode === "full" || this.mode === "legacy")) this.startBell();
+    if (this.deferred && this.deps.isIdle()) await this.recheck();
   }
 
   private clearInterval(): void {
@@ -428,6 +549,7 @@ export class Controller {
     if (this.stopped || this.bell) return;
     const gen = ++this.bellGen;
     this.bellState = "running";
+    this.bellRefused = false;
     this.bell = this.deps.startDoorbell(
       (line) => {
         if (gen === this.bellGen) this.onDoorbellLine(line);
@@ -435,6 +557,7 @@ export class Controller {
       (code, signal) => {
         if (gen === this.bellGen) this.onDoorbellExit(code, signal);
       },
+      this.native,
     );
   }
 
@@ -443,7 +566,10 @@ export class Controller {
     this.bell = null;
     this.bellGen++;
     const how = code !== null ? `exit ${code}` : `signal ${signal ?? "unknown"}`;
-    this.bellState = `stopped (${how}; ${LOG_HINT})`;
+    this.bellRefused = this.native && code === NOT_READER;
+    this.bellState = this.bellRefused
+      ? `stopped (another session holds ${this.name ?? "this name"}'s reader lock; tried again every ${Math.round(this.config.refreshMs / 1000)} s; ${LOG_HINT})`
+      : `stopped (${how}; ${LOG_HINT})`;
     this.render();
   }
 
@@ -485,7 +611,11 @@ export class Controller {
     if (!this.wakeOn) return;
     const wait = this.cooldownLeft(ring);
     if (wait <= 0 && this.deps.isIdle()) {
-      this.wake(ring);
+      if (this.native) {
+        // Deferred until the delivery is in: a read that fails or finds Pi busy is tried again.
+        this.deferred = true;
+        this.background(this.deliver());
+      } else this.wake(ring);
       return;
     }
     // The doorbell rings again, with its totals, for each new message: a later ring with direct
@@ -507,6 +637,179 @@ export class Controller {
       this.cooldownTimer = null;
       if (!this.stopped && this.deferred && this.deps.isIdle()) this.background(this.recheck());
     }, ms);
+  }
+
+  /** Run FN after every read before it has ended, whatever became of them. */
+  private exclusive<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.reading.then(fn, fn);
+    this.reading = next.catch(() => undefined);
+    return next;
+  }
+
+  private describeHandover(h: Extract<Handover, { kind: "failed" }>): string {
+    if (h.reason) return h.reason;
+    if (h.result.code === NOT_READER) return `another session holds ${this.name ?? "this name"}'s reader lock, or its turn (${LOG_HINT})`;
+    return describeFailure(h.result, null);
+  }
+
+  private deliveryDetails(h: Extract<Handover, { kind: "delivery" }>): WakeDetails {
+    return { name: h.head.name, direct: 0, channel: 0, digest: "", items: h.head.items, more: h.head.more };
+  }
+
+  /**
+   * Read the session's mail and put it into the session, starting a turn; only while Pi is idle.
+   * agent-mail commits the batch only after Pi took the message, so a delivery that Pi could not
+   * take goes back whole and comes again. Never rejects.
+   */
+  private deliver(): Promise<"delivered" | "empty" | "busy" | "failed"> {
+    return this.exclusive(async () => {
+      try {
+        if (this.stopped || !this.native || this.mode !== "full" || this.name === null) return "failed";
+        if (!this.deps.isIdle()) {
+          this.deferred = true;
+          return "busy";
+        }
+        const h = await this.deps.handover(["read", this.name, "--handover", "--session", String(this.deps.pid)]);
+        if (this.stopped) {
+          if (h.kind === "delivery") await h.refuse();
+          return "failed";
+        }
+        if (h.kind === "failed") {
+          this.readProblem = this.describeHandover(h);
+          this.deferred = true;
+          this.render();
+          return "failed";
+        }
+        if (h.kind === "empty") {
+          this.deferred = false;
+          this.heldUntil = 0;
+          this.readFine();
+          return "empty";
+        }
+        if (h.head.name !== this.name || !this.deps.isIdle()) {
+          await h.refuse();
+          this.deferred = true;
+          return h.head.name === this.name ? "busy" : "failed";
+        }
+        try {
+          this.deps.sendWake(deliveryText(h.head.name, h.head.items, h.head.more, h.text), { display: true, details: this.deliveryDetails(h) });
+        } catch (error) {
+          await h.refuse();
+          this.deferred = true;
+          this.readProblem = `Pi did not take the delivery, which went back (${cleanText(String(error), 160)})`;
+          this.render();
+          return "failed";
+        }
+        this.lastWakeAt = this.deps.now();
+        this.heldUntil = 0;
+        // More than one batch waits: the rest follows when Pi has settled.
+        this.deferred = h.head.more > 0;
+        if (await h.take()) this.readFine();
+        else this.notCommitted();
+        if (!this.stopped) this.background(this.refresh());
+        return "delivered";
+      } catch (error) {
+        this.deferred = true;
+        this.fail(error);
+        return "failed";
+      }
+    });
+  }
+
+  private notCommitted(): void {
+    if (this.stopped) return;
+    this.readProblem = "a delivery reached the session, but agent-mail did not commit it: the same mail will be delivered again";
+    this.render();
+  }
+
+  private readFine(): void {
+    if (this.readProblem === null) return;
+    this.readProblem = null;
+    if (!this.stopped) this.render();
+  }
+
+  /**
+   * A run is starting (before_agent_start). When anything waits, read it and hand it to that run;
+   * when nothing does, do nothing at all. OWN: the run was started by this extension's own
+   * delivery. The batch is committed once the run has started (onRunStart). Never rejects.
+   */
+  async onTurnStart(own: boolean): Promise<TurnDelivery | null> {
+    if (this.stopped || own || !this.native || this.mode !== "full" || this.name === null) return null;
+    return this.exclusive(async () => {
+      try {
+        const stale = this.pendingTake;
+        this.pendingTake = null;
+        if (stale) await stale.refuse();
+        if (this.stopped || !this.native || this.mode !== "full" || this.name === null) return null;
+        const name = this.name;
+        const result = await this.deps.run(["pending", name, "--format", "json"]);
+        if (this.stopped) return null;
+        const parsed = result.spawnError || result.timedOut || result.truncated ? null : parseStatus(result.stdout);
+        if (parsed?.kind !== "ok" || result.code !== 0 || parsed.status.name !== name) {
+          this.stale = true;
+          this.lastFailure = describeFailure(result, parsed);
+          this.render();
+          return null;
+        }
+        const status = parsed.status;
+        this.status = status;
+        this.stale = false;
+        this.lastFailure = null;
+        this.render();
+        if (status.direct === 0 && status.broadcast === 0 && !status.channels.some((c) => c.unread > 0 && !c.missing)) return null;
+        const h = await this.deps.handover(["read", name, "--handover", "--session", String(this.deps.pid)]);
+        if (this.stopped) {
+          if (h.kind === "delivery") await h.refuse();
+          return null;
+        }
+        if (h.kind === "failed") {
+          this.readProblem = this.describeHandover(h);
+          this.render();
+          return null;
+        }
+        if (h.kind === "empty") {
+          this.readFine();
+          return null;
+        }
+        if (h.head.name !== name) {
+          await h.refuse();
+          return null;
+        }
+        this.pendingTake = h;
+        return { text: deliveryText(h.head.name, h.head.items, h.head.more, h.text), details: this.deliveryDetails(h) };
+      } catch (error) {
+        this.fail(error);
+        return null;
+      }
+    });
+  }
+
+  /** The run has started with its messages: commit the delivery it was handed. */
+  onRunStart(): void {
+    const h = this.pendingTake;
+    if (this.stopped || h === null) return;
+    this.pendingTake = null;
+    this.lastWakeAt = this.deps.now();
+    if (h.head.more > 0) this.deferred = true;
+    this.background(
+      h.take().then((taken) => {
+        if (taken) this.readFine();
+        else this.notCommitted();
+        if (!this.stopped) return this.refresh();
+        return undefined;
+      }),
+    );
+  }
+
+  /**
+   * The reason to refuse a tool call, or null: with the extension as the reader, the model's own
+   * receive is never needed, and it is stopped before it reaches the MCP server.
+   */
+  blocks(toolName: string, args: unknown): string | null {
+    // While another holder keeps the lock from the doorbell (a server older than 2.6 that this
+    // session still runs, say), the extension cannot read, so the model's receive is let through.
+    if (this.stopped || !this.native || this.mode !== "full" || this.bellRefused) return null;
+    return classifyCall(toolName, args) === "receive" ? RECEIVE_BLOCKED : null;
   }
 
   /** Send the notice. A failure leaves the wake deferred, to be tried again at the next check. */
@@ -553,7 +856,10 @@ export class Controller {
         this.armCooldown(held);
         return;
       }
-      if (this.deferred && this.wakeOn && this.deps.isIdle()) this.wake(ring);
+      if (this.deferred && this.wakeOn && this.deps.isIdle()) {
+        if (this.native) await this.deliver();
+        else this.wake(ring);
+      }
     } finally {
       this.rechecking = false;
     }
@@ -568,6 +874,13 @@ export class Controller {
     if (aborted && this.cooldownTimer !== null) {
       this.deps.clearTimeout(this.cooldownTimer);
       this.cooldownTimer = null;
+    }
+    // A delivery handed to a run that never started goes back, and comes again.
+    const unstarted = this.pendingTake;
+    this.pendingTake = null;
+    if (unstarted) {
+      this.deferred = true;
+      this.background(unstarted.refuse());
     }
     this.background(this.refresh());
     if (this.deferred && !aborted) {
@@ -585,6 +898,7 @@ export class Controller {
     if (this.stopped) return;
     const op = classifyCall(toolName, args);
     if (op === null) return;
+    this.serverSeen = true;
     if (this.calls.size >= MAX_TRACKED_CALLS) this.calls.delete(this.calls.keys().next().value as string);
     this.calls.set(id, op);
   }
@@ -613,7 +927,20 @@ export class Controller {
 
   private details(): string {
     const lines = [renderDetails(this.view(), this.bellState, this.wakeState())];
+    if (this.mode === "full") {
+      lines.push(
+        this.native
+          ? "mail is read by: this extension, which delivers it into the session (the agent never calls receive)"
+          : "mail is read by: the agent (agent-mail before 2.6: a wake names the receive tool)",
+      );
+      if (this.bound !== null) lines.push(`the name was given with /mailbox, and this Pi session keeps it`);
+    }
+    if (this.mode === "inactive" && this.noIdentity) {
+      if (this.problem) lines.push(`agent-mail says: ${this.problem}`);
+      lines.push(NAME_HINT);
+    }
     if (this.mode === "error" && this.problem) lines.push(`agent-mail says: ${this.problem}`);
+    if (this.readProblem !== null) lines.push(`the last read failed: ${this.readProblem}`);
     if (this.stale && this.lastFailure) lines.push(`the last refresh failed: ${this.lastFailure}`);
     return lines.join("\n");
   }
@@ -650,21 +977,35 @@ export class Controller {
       if (this.stopped) return "agent-mail: stopped";
       const line = parseJoinLine(args);
       if (line === null) return `agent-mail: that join line has a word that is not a name or a topic; nothing was changed\n${MAILBOX_USAGE}`;
-      if (this.mode === "inactive" && this.allowed) await this.probe();
+      if (this.mode === "inactive" && this.allowed) await this.probeBound();
       else await this.refresh();
       if (this.stopped) return "agent-mail: stopped";
+      let note: string[] = [];
+      if (this.mode === "inactive" && this.allowed && this.noIdentity) {
+        if (line.name === null) {
+          return [`agent-mail: this session has no mailbox name${this.problem ? `: ${this.problem}` : ""}. Nothing was changed.`, NAME_HINT].join("\n");
+        }
+        const refusal = await this.bind(line.name);
+        if (this.stopped) return "agent-mail: stopped";
+        if (typeof refusal === "string") return refusal;
+        note = refusal;
+      }
       if (this.mode !== "full" || this.name === null || this.status === null) {
-        return `agent-mail: /mailbox needs agent-mail 2.3 or later and a session name; nothing was changed\n${this.details()}`;
+        const why = this.mode === "legacy" ? "/mailbox needs agent-mail 2.3 or later" : "/mailbox cannot wire this session now";
+        return `agent-mail: ${why}; nothing was changed\n${this.details()}`;
       }
       const name = this.name;
       if (line.name !== null && line.name !== name) {
-        return `agent-mail: this session's mailbox name is ${name}, not ${cleanText(line.name, 64)}: the name comes from its agent-deck title. Nothing was changed.`;
+        const source = this.bound === name ? "it was given with /mailbox in this Pi session" : "the name comes from its agent-deck title";
+        return `agent-mail: this session's mailbox name is ${name}, not ${cleanText(line.name, 64)}: ${source}. Nothing was changed.`;
       }
-      if (line.specs.length === 0) return `${this.details()}\n${MAILBOX_USAGE}`;
+      if (line.specs.length === 0) return [...note, this.details(), MAILBOX_USAGE].join("\n");
       const status = this.status;
       const keep = new Set([status.defaultChannel, ...line.specs.map((spec) => spec.channel)]);
       const done: string[] = [];
-      const before = (): string[] => (done.length > 0 ? [`done before it: ${done.join(", ")}`] : []);
+      const before = (): string[] => [...note, ...(done.length > 0 ? [`done before it: ${done.join(", ")}`] : [])];
+      // With agent-mail 2.6 this Pi's own runs pass the reader lock that its doorbell or MCP server holds.
+      const mine = this.native ? ["--session", String(this.deps.pid)] : [];
       const failed = (what: string, result: RunResult): string =>
         [`agent-mail: ${what} failed (${describeFailure(result, null)}); the wiring stopped there.`, ...before(), this.details()].join("\n");
       const named = new Set(line.specs.map((spec) => spec.channel));
@@ -673,20 +1014,20 @@ export class Controller {
       const steps: Step[] = [
         ...status.channels
           .filter((channel) => !keep.has(channel.name) && !channel.pinned)
-          .map((channel) => ({ label: `dropped +${channel.name}`, args: ["unsubscribe", name, channel.name], call: `unsubscribe {"channel": "${channel.name}"}` })),
+          .map((channel) => ({ label: `dropped +${channel.name}`, args: ["unsubscribe", name, channel.name, ...mine], call: `unsubscribe {"channel": "${channel.name}"}` })),
         ...all.map((spec) => ({
           label: `${spec.write ? "!" : ""}${spec.wake ? "++" : "+"}${spec.channel}`,
-          args: ["subscribe", name, spec.channel, spec.wake ? "--wake" : "--no-wake", spec.write ? "--write" : "--no-write"],
+          args: ["subscribe", name, spec.channel, spec.wake ? "--wake" : "--no-wake", spec.write ? "--write" : "--no-write", ...mine],
           call: `subscribe {"channel": "${spec.channel}", "wake": ${spec.wake}, "write": ${spec.write}}`,
         })),
       ];
       for (const [index, step] of steps.entries()) {
         const result = await this.locked(step.args);
         if (this.stopped) return "agent-mail: stopped";
-        // The session's own agent-mail server keeps the name's reader lock for as long as it
-        // lives, which in Pi is some minutes after the agent's last mail tool call. Then only
-        // that server can change the subscriptions: the rest goes to the agent, as tool calls.
-        if (result.code === NOT_READER) return this.handOver(name, steps.slice(index).map((left) => left.call), before());
+        // Before agent-mail 2.6 the session's own server keeps the name's reader lock for as long
+        // as it lives, which in Pi is some minutes after the agent's last mail tool call. Then
+        // only that server can change the subscriptions: the rest goes to the agent, as tool calls.
+        if (result.code === NOT_READER && !this.native) return this.handOver(name, steps.slice(index).map((left) => left.call), before());
         if (result.code !== 0) return failed(step.args[0] === "unsubscribe" ? `unsubscribe +${step.args[2]}` : `subscribe +${step.args[2]}`, result);
         done.push(step.label);
       }
@@ -694,11 +1035,52 @@ export class Controller {
       if (this.stopped) return "agent-mail: stopped";
       // Mail that already waits: wake the agent for it now, as /mail check does.
       const woke = await this.check();
-      return [`agent-mail: ${name} joined: ${done.join(", ")}`, woke].join("\n");
+      return [...note, `agent-mail: ${name} joined: ${done.join(", ")}`, woke].join("\n");
     } catch (error) {
       this.fail(error);
       return `agent-mail: /mailbox failed: ${cleanText(String(error), 160)}`;
     }
+  }
+
+  /**
+   * Give this session the mailbox name NAME, which agent-mail found no name for: refused when
+   * agent-mail refuses the name, or when another session on this host reads it. A refusal is the
+   * text to show; otherwise the lines to put before the join's own.
+   */
+  private async bind(name: string): Promise<string | string[]> {
+    const said = this.problem;
+    const shown = cleanText(name, 64);
+    const result = await this.deps.run(["taken", name, "--parent", String(this.deps.pid)]);
+    if (this.stopped) return "agent-mail: stopped";
+    const parsed = result.spawnError || result.timedOut || result.truncated ? null : parseTaken(result.stdout);
+    if (parsed === null || parsed.kind === "invalid") {
+      const why = result.code === 2 ? "naming a session with /mailbox needs agent-mail 2.6 or later" : describeFailure(result, null);
+      return `agent-mail: ${shown} was not bound (${why}). Nothing was changed.`;
+    }
+    if (parsed.kind === "error") return `agent-mail: ${shown} cannot be this session's mailbox name: ${parsed.problem}. Nothing was changed.\n${NAME_HINT}`;
+    if (parsed.kind === "taken" && parsed.by !== "host") {
+      return `agent-mail: ${shown} is in use: ${parsed.why}. Nothing was changed; give this session another name.`;
+    }
+    this.deps.bindName(name);
+    this.bound = name;
+    await this.probe();
+    if (this.stopped) return "agent-mail: stopped";
+    if (this.mode !== "full" || this.name !== name) {
+      this.deps.bindName(null);
+      this.bound = null;
+      const now = this.details();
+      if (this.mode === "inactive") this.problem = said;
+      return `agent-mail: ${shown} was not bound; nothing was changed\n${now}`;
+    }
+    try {
+      this.deps.storeName(name);
+    } catch (error) {
+      this.fail(error);
+    }
+    const lines = [`agent-mail: this session's mailbox name is now ${name}; this Pi session keeps it across a reload, a resume and a restart.`];
+    if (parsed.kind === "taken") lines.push(`agent-mail: note: ${parsed.why}. If a session there still reads ${name}, give this one another name.`);
+    if (this.serverSeen) lines.push("agent-mail: this session's agent-mail server started before it had a name: run /reload so that it sends as " + name + ".");
+    return lines;
   }
 
   /** Ask the agent to finish a join line through its own agent-mail server, which holds the lock. */
@@ -789,10 +1171,24 @@ export class Controller {
   }
 
   private async check(): Promise<string> {
-    if (this.mode === "inactive" && this.allowed) await this.probe();
+    if (this.mode === "inactive" && this.allowed) await this.probeBound();
     else await this.refresh();
     if (this.stopped) return "agent-mail: stopped";
     if ((this.mode !== "full" && this.mode !== "legacy") || this.name === null) return this.details();
+    if (this.native) {
+      const outcome = await this.deliver();
+      if (this.stopped) return "agent-mail: stopped";
+      switch (outcome) {
+        case "delivered":
+          return "agent-mail: delivered the waiting mail into the session";
+        case "empty":
+          return `agent-mail: nothing to deliver now\n${this.details()}`;
+        case "busy":
+          return "agent-mail: Pi is busy, so the mail is delivered when it settles, or with the next turn";
+        default:
+          return `agent-mail: the delivery failed\n${this.details()}`;
+      }
+    }
     const ring = await this.contextRing();
     if (this.stopped) return "agent-mail: stopped";
     if (ring === "failed") return `agent-mail: the check failed\n${this.details()}`;
@@ -812,7 +1208,7 @@ export class Controller {
       this.render();
       return "agent-mail: doorbell started";
     }
-    if (this.allowed) await this.probe();
+    if (this.allowed) await this.probeBound();
     return this.details();
   }
 }

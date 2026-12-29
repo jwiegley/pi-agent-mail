@@ -2,8 +2,13 @@ import { fauxAssistantMessage, fauxToolCall, registerFauxProvider } from "@earen
 
 // A local model for the end-to-end run; no request leaves Pi. It answers by
 // the last message in its context:
-// - the extension's wake notice: call agent-mail's receive through the mcp
-//   proxy, or say "no-adapter" when this Pi has no mcp tool;
+// - the extension's wake notice (agent-mail before 2.6): call agent-mail's
+//   receive through the mcp proxy, or say "no-adapter" when this Pi has no
+//   mcp tool;
+// - a delivery the extension read itself (agent-mail 2.6): say "ok", as for
+//   anything else, and call nothing;
+// - the prompt "receive-check": call receive all the same, which the
+//   extension must block; "channels-check": call agent-mail's channels;
 // - the prompt "guard-check": run a bash command that pipes agent-mail read
 //   into head, which the extension must block;
 // - a tool result: say "done", naming the tool and whether it failed;
@@ -49,6 +54,11 @@ function respond(context: any) {
       fauxToolCall("mcp", { server: "agent-mail", tool: "receive", args: { me: NAME } }, { id: `receive-${turn}` }),
       { stopReason: "toolUse" },
     );
+  }
+  if (text.trim() === "receive-check" || text.trim() === "channels-check") {
+    if (!tools.has("mcp")) return fauxAssistantMessage("no-adapter");
+    const call = text.trim() === "receive-check" ? { tool: "receive", args: { me: NAME } } : { tool: "channels", args: {} };
+    return fauxAssistantMessage(fauxToolCall("mcp", { server: "agent-mail", ...call }, { id: `mail-${turn}` }), { stopReason: "toolUse" });
   }
   if (text.trim() === "guard-check") {
     return fauxAssistantMessage(fauxToolCall("bash", { command: `agent-mail read ${NAME} | head -1` }, { id: `guard-${turn}` }), {

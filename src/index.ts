@@ -1,14 +1,16 @@
 // pi-agent-mail: a Pi extension that keeps a session with an agent-mail name
-// in touch with its mailbox. It runs agent-mail's doorbell and wakes the
-// agent with a fixed notice when peer mail waits, watches the agent's own
-// agent-mail tool calls, holds back the one CLI misuse that loses mail, and
-// keeps a status light of the subscribed channels and what waits in each.
-// It never receives mail itself: the agent-mail MCP server stays the reader.
+// in touch with its mailbox. With agent-mail 2.6 or later it is the session's
+// reader: it runs agent-mail's doorbell, reads the mail itself when Pi is idle
+// and at the start of each turn, and puts each delivery into the session, so
+// the model never calls receive and an empty mailbox costs nothing. It also
+// watches the agent's own agent-mail tool calls, holds back the one CLI misuse
+// that loses mail, and keeps a status light of the subscribed channels and
+// what waits in each. With an older agent-mail it only rings.
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 import { type Config, Controller, type Deps, type ProcessSlot } from "./controller.ts";
-import { runAgentMail, sessionEnvironment, startDoorbell } from "./process.ts";
+import { handoverAgentMail, runAgentMail, sessionEnvironment, startDoorbell } from "./process.ts";
 import type { Theme } from "./render.ts";
 import { guardBash } from "./tools.ts";
 
@@ -33,9 +35,57 @@ export const MAX_REFRESH_SECONDS = 600;
 export const DEFAULT_COOLDOWN_SECONDS = 20;
 export const STATUS_KEY = "agent-mail";
 export const MESSAGE_TYPE = "agent-mail";
+/** The custom entry that keeps a name given with /mailbox in the Pi session. */
+export const NAME_ENTRY = "agent-mail-name";
+const NAME_VARIABLE = "AGENT_MAIL_NAME";
 export const SUBCOMMANDS = ["check", "pause", "resume", "restart"] as const;
 
 const SLOT_KEY = Symbol.for("pi-agent-mail/process-slot");
+const BINDING_KEY = Symbol.for("pi-agent-mail/name-binding");
+
+/** The name this extension put into Pi's own environment, and what stood there before. */
+interface Binding {
+  name: string | null;
+  original: string | undefined;
+}
+
+/** One per Pi process, across reloads of this module, like the process slot. */
+function binding(): Binding {
+  const holder = globalThis as unknown as Record<symbol, Binding | undefined>;
+  holder[BINDING_KEY] ??= { name: null, original: undefined };
+  return holder[BINDING_KEY];
+}
+
+/**
+ * Bind NAME as the Pi process's mailbox name, or with null take the binding away again. It
+ * lives in Pi's own environment, so that the session's MCP server, which the managed launcher
+ * starts with AGENT_MAIL_NAME inherited, binds the same name as the extension's runs.
+ */
+function bindProcessName(name: string | null): void {
+  const b = binding();
+  if (name !== null) {
+    if (b.name === null) b.original = process.env[NAME_VARIABLE];
+    b.name = name;
+    process.env[NAME_VARIABLE] = name;
+    return;
+  }
+  if (b.name === null) return;
+  b.name = null;
+  if (b.original === undefined) delete process.env[NAME_VARIABLE];
+  else process.env[NAME_VARIABLE] = b.original;
+  b.original = undefined;
+}
+
+/** ENV for one agent-mail run: with the bound name, or with UNBOUND as it was before the binding. */
+function withBinding(env: NodeJS.ProcessEnv, unbound: boolean): NodeJS.ProcessEnv {
+  const b = binding();
+  if (b.name === null) return env;
+  const out = { ...env };
+  if (!unbound) out[NAME_VARIABLE] = b.name;
+  else if (b.original === undefined) delete out[NAME_VARIABLE];
+  else out[NAME_VARIABLE] = b.original;
+  return out;
+}
 const PLAIN: Theme = { fg: (_color, text) => text };
 // agent-mail's sources of a session's name (resolve_identity), as its environment carries them.
 const NAME_SOURCES = ["AGENT_MAIL_NAME", "AGENTDECK_TITLE", "AGENTDECK_IDENTITY_FILE", "AGENTDECK_INSTANCE_ID"] as const;
@@ -98,9 +148,13 @@ export function createAgentMailExtension(options: AgentMailOptions = {}): (pi: E
     // types and when Pi settles, rather than counting and sticking.
     let promptOpen = false;
 
-    // agent-mail's rule, in every mode: never pipe read or watch into a cutter.
+    // agent-mail's rule, in every mode: never pipe read or watch into a cutter. And where the
+    // extension reads the mail, the model's own receive stops here, before the MCP server.
     pi.on("tool_call", (event) => {
-      if (event.toolName !== "bash") return undefined;
+      if (event.toolName !== "bash") {
+        const refusal = controller?.blocks(event.toolName, event.input) ?? null;
+        return refusal ? { block: true, reason: refusal } : undefined;
+      }
       const command = (event.input as { command?: unknown } | undefined)?.command;
       if (typeof command !== "string") return undefined;
       const reason = guardBash(command);
@@ -112,13 +166,16 @@ export function createAgentMailExtension(options: AgentMailOptions = {}): (pi: E
       runs?.abort();
       controller = null;
       if (options.disabled) return;
-      const env = options.env ?? sessionEnvironment(process.env);
+      // Read at each run: a name bound with /mailbox changes Pi's environment while it runs.
+      const environment = (unbound = false) => withBinding(options.env ?? sessionEnvironment(process.env), unbound);
       const aborter = new AbortController();
       runs = aborter;
       const deps: Deps = {
         slot: processSlot(),
-        run: (args) => runAgentMail(bin, args, { env, signal: aborter.signal }),
-        startDoorbell: (onLine, onExit) => startDoorbell(bin, process.pid, onLine, onExit, { env }),
+        pid: process.pid,
+        run: (args, unbound) => runAgentMail(bin, args, { env: environment(unbound), signal: aborter.signal }),
+        handover: (args) => handoverAgentMail(bin, args, { env: environment(), signal: aborter.signal }),
+        startDoorbell: (onLine, onExit, hold) => startDoorbell(bin, process.pid, onLine, onExit, { env: environment(), hold }),
         // Monotonic, so a clock step never stretches the cooldown; the hand-over between
         // runtimes stays inside this process, where it is comparable.
         now: () => performance.now(),
@@ -135,7 +192,18 @@ export function createAgentMailExtension(options: AgentMailOptions = {}): (pi: E
             return false;
           }
         },
-        hasNameSource: () => NAME_SOURCES.some((name) => (env[name] ?? "").trim() !== ""),
+        hasNameSource: () => NAME_SOURCES.some((name) => (environment()[name] ?? "").trim() !== ""),
+        bindName: bindProcessName,
+        storedName: () => {
+          try {
+            const entry = ctx.sessionManager?.getLatestCustomEntry?.(NAME_ENTRY, { scope: "all" }) as { type?: string; data?: unknown } | undefined;
+            const name = entry?.type === "custom" ? (entry.data as { name?: unknown } | undefined)?.name : undefined;
+            return typeof name === "string" ? name : null;
+          } catch {
+            return null;
+          }
+        },
+        storeName: (name) => pi.appendEntry(NAME_ENTRY, { name }),
         toolNames: () => {
           try {
             return pi.getActiveTools();
@@ -173,6 +241,20 @@ export function createAgentMailExtension(options: AgentMailOptions = {}): (pi: E
       runs?.abort();
       runs = null;
       promptOpen = false;
+    });
+
+    // A run is starting: when mail waits, the extension reads it and hands it to that run.
+    pi.on("before_agent_start", async (event) => {
+      const started = event as { messageType?: string; message?: { customType?: string } };
+      const own = started.messageType === "custom" && started.message?.customType === MESSAGE_TYPE;
+      const delivery = await controller?.onTurnStart(own);
+      if (!delivery) return undefined;
+      return { message: { customType: MESSAGE_TYPE, content: delivery.text, display: true, details: delivery.details } };
+    });
+
+    // The run holds its starting messages now: agent-mail may commit the delivery among them.
+    pi.on("agent_start", () => {
+      controller?.onRunStart();
     });
 
     pi.on("agent_settled", (event) => {

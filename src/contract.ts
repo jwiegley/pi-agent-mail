@@ -227,3 +227,76 @@ export function parseRingLine(line: string): Ring | null {
   if (!match || !isMailName(match[1])) return null;
   return { name: match[1], digest: match[2], direct: Number(match[3]), channel: Number(match[4]) };
 }
+
+export interface HandoverHead {
+  agentMail: string;
+  name: string;
+  bytes: number;
+  items: number;
+  more: number;
+}
+
+export type HandoverHeadResult =
+  | { kind: "ok"; head: HandoverHead }
+  | { kind: "error"; error: string; problem: string }
+  | { kind: "invalid"; reason: string };
+
+/** The first line of `agent-mail read NAME --handover` (agent-mail 2.6.0), read strictly. */
+export function parseHandoverHead(line: string): HandoverHeadResult {
+  try {
+    const value = decode(line);
+    if ("error" in value) {
+      if (typeof value.error !== "string" || !ERROR_CODE_RE.test(value.error)) refuse("error is not an error code");
+      if (typeof value.problem !== "string") refuse("problem is not text");
+      return { kind: "error", error: value.error, problem: cleanText(value.problem, MAX_PROBLEM) };
+    }
+    return {
+      kind: "ok",
+      head: {
+        agentMail: value.agent_mail as string,
+        name: mailName(value.name, "name"),
+        bytes: count(value.bytes, "bytes"),
+        items: count(value.items, "items"),
+        more: count(value.more, "more"),
+      },
+    };
+  } catch (error) {
+    if (error instanceof Refused) return { kind: "invalid", reason: error.message };
+    throw error;
+  }
+}
+
+export type TakenResult =
+  | { kind: "free"; name: string }
+  /** BY: a reader lock or a doorbell of another session on this host, or a member record of another host. */
+  | { kind: "taken"; name: string; by: "lock" | "doorbell" | "host"; why: string }
+  | { kind: "error"; error: string; problem: string }
+  | { kind: "invalid"; reason: string };
+
+/** The one line of `agent-mail taken NAME` (agent-mail 2.6.0), read strictly. */
+export function parseTaken(text: string): TakenResult {
+  try {
+    const value = decode(text);
+    if ("error" in value) {
+      if (typeof value.error !== "string" || !ERROR_CODE_RE.test(value.error)) refuse("error is not an error code");
+      if (typeof value.problem !== "string") refuse("problem is not text");
+      return { kind: "error", error: value.error, problem: cleanText(value.problem, MAX_PROBLEM) };
+    }
+    const name = mailName(value.name, "name");
+    if (value.taken === null && value.by === null) return { kind: "free", name };
+    if (typeof value.taken !== "string") refuse("taken is neither null nor text");
+    if (value.by !== "lock" && value.by !== "doorbell" && value.by !== "host") refuse("by is not lock, doorbell or host");
+    return { kind: "taken", name, by: value.by as "lock" | "doorbell" | "host", why: cleanText(value.taken as string, MAX_PROBLEM) };
+  } catch (error) {
+    if (error instanceof Refused) return { kind: "invalid", reason: error.message };
+    throw error;
+  }
+}
+
+/** True when VERSION (agent-mail's "2.6.0") is at least MAJOR.MINOR. */
+export function versionAtLeast(version: string, major: number, minor: number): boolean {
+  const match = /^(\d{1,4})\.(\d{1,4})\.\d{1,4}$/.exec(version);
+  if (!match) return false;
+  const [a, b] = [Number(match[1]), Number(match[2])];
+  return a > major || (a === major && b >= minor);
+}

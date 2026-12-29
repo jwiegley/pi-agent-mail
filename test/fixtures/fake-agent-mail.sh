@@ -63,6 +63,87 @@ pi2)
     esac
     exit 0
     ;;
+pi26)
+    # Answers like agent-mail 2.6 for the session "pi": the extension is the reader. The doorbell
+    # (with --hold) rings once when FAKE_RING is set. A handover read prints FAKE_BODY while the
+    # file FAKE_MAIL exists, and "commits" (removes it, and notes the outcome in FAKE_LOG) only
+    # when the line "ok" arrives on its input.
+    case "$*" in
+    "pending --format json" | "pending pi --format json") printf '%s\n' "$FAKE_JSON" ;;
+    "pending pi --format context") if [ -e "$FAKE_MAIL" ]; then printf '%s\n' "$RING"; fi ;;
+    "watch --doorbell --forever --hold --parent "*)
+        if [ -n "$FAKE_RING" ]; then printf '%s\n' "$RING"; fi
+        sleep 30
+        ;;
+    "read pi --handover --session "*)
+        if [ ! -e "$FAKE_MAIL" ]; then
+            printf '%s\n' '{"v": 1, "agent_mail": "2.6.0", "name": "pi", "bytes": 0, "items": 0, "more": 0}'
+            exit 0
+        fi
+        printf '{"v": 1, "agent_mail": "2.6.0", "name": "pi", "bytes": %s, "items": 1, "more": 0}\n' "$(printf '%s\n' "$FAKE_BODY" | wc -c | tr -d ' ')"
+        printf '%s\n' "$FAKE_BODY"
+        answer=
+        read -r answer
+        if [ "$answer" = ok ]; then
+            rm -f "$FAKE_MAIL"
+            echo committed >>"$FAKE_LOG"
+            exit 0
+        fi
+        echo "put back" >>"$FAKE_LOG"
+        exit 3
+        ;;
+    *)
+        echo "fake-agent-mail: unexpected arguments: $*" >&2
+        exit 64
+        ;;
+    esac
+    exit 0
+    ;;
+named)
+    # agent-mail 2.6 for a session whose title binds nothing (FAKE_NAMES is the problem it gives):
+    # it answers as the session AGENT_MAIL_NAME names, once that is set.
+    full() {
+        printf '{"v": 1, "agent_mail": "2.6.0", "name": "%s", "host": "hera", "paused": false, "direct": 0, "broadcast": 0, "channels": [{"name": "fleet", "unread": 0, "wake": false, "write": false, "pinned": false, "missing": false}], "write_targets": [], "default_channel": "fleet", "ring": null, "last_delivery": null}\n' "$1"
+    }
+    case "$1 $2" in
+    "pending --format")
+        if [ -n "$AGENT_MAIL_NAME" ]; then
+            full "$AGENT_MAIL_NAME"
+        else
+            printf '{"v": 1, "agent_mail": "2.6.0", "name": null, "error": "no_identity", "problem": "%s"}\n' "$FAKE_NAMES"
+            exit 1
+        fi
+        ;;
+    "pending "*) full "$2" ;;
+    "taken agent-mail")
+        printf '%s\n' '{"v": 1, "agent_mail": "2.6.0", "name": null, "error": "reserved_name", "problem": "the mailbox name '"'"'agent-mail'"'"' is reserved"}'
+        exit 1
+        ;;
+    "taken "*) printf '{"v": 1, "agent_mail": "2.6.0", "name": "%s", "host": "hera", "by": null, "taken": null}\n' "$2" ;;
+    "subscribe "* | "unsubscribe "*) echo done ;;
+    "watch --doorbell") sleep 30 ;;
+    "read "*) printf '{"v": 1, "agent_mail": "2.6.0", "name": "%s", "bytes": 0, "items": 0, "more": 0}\n' "$2" ;;
+    *)
+        echo "fake-agent-mail: unexpected arguments: $*" >&2
+        exit 64
+        ;;
+    esac
+    exit 0
+    ;;
+handover)
+    # One handover read, as FAKE_HEAD and FAKE_BODY say; the outcome goes to FAKE_LOG.
+    printf '%s\n' "$FAKE_HEAD"
+    if [ -n "$FAKE_BODY" ]; then printf '%s' "$FAKE_BODY"; fi
+    if [ -n "$FAKE_STALL" ]; then sleep 30; fi
+    answer=
+    read -r answer
+    if [ "$answer" = ok ]; then
+        echo committed >>"$FAKE_LOG"
+        exit "${FAKE_EXIT:-0}"
+    fi
+    echo "put back" >>"$FAKE_LOG"
+    exit 3
+    ;;
 *)
     echo "fake-agent-mail: unknown FAKE_MODE '$FAKE_MODE'" >&2
     exit 64

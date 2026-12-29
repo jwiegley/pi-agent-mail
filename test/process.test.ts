@@ -1,7 +1,9 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "bun:test";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { runAgentMail, sessionEnvironment, startDoorbell } from "../src/process.ts";
+import { handoverAgentMail, runAgentMail, sessionEnvironment, startDoorbell } from "../src/process.ts";
 import { literal, nothingMatches, privateCopy } from "./processes.ts";
 
 describe("sessionEnvironment", () => {
@@ -166,5 +168,124 @@ describe("startDoorbell", () => {
       startDoorbell(join(import.meta.dir, "no-such-agent-mail"), 1, () => {}, (code, signal) => resolve([code, signal]));
     });
     expect(await exited).toEqual([null, null]);
+  });
+});
+
+describe("handoverAgentMail", () => {
+  const head = (bytes: number, items = 1, more = 0) => JSON.stringify({ v: 1, agent_mail: "2.6.0", name: "pi", bytes, items, more });
+  const BODY = "agent-mail [3f9a1c2e]: 1 item(s) for pi\nhéllo\n";
+  const bytes = Buffer.byteLength(BODY, "utf8");
+  function logFile(): { path: string; read(): string } {
+    const dir = mkdtempSync(join(tmpdir(), "pi-agent-mail-handover-"));
+    cleanup.push(dir);
+    const path = join(dir, "log");
+    return { path, read: () => (existsSync(path) ? readFileSync(path, "utf8") : "") };
+  }
+  const cleanup: string[] = [];
+  afterAll(() => {
+    for (const dir of cleanup) rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("a delivery is exactly the bytes its first line counts, and take() commits it", async () => {
+    const log = logFile();
+    const h = await handoverAgentMail(FAKE, ["read", "pi", "--handover"], { env: env("handover", { FAKE_HEAD: head(bytes), FAKE_BODY: BODY, FAKE_LOG: log.path }) });
+    expect(h.kind).toBe("delivery");
+    if (h.kind !== "delivery") return;
+    expect(h.text).toBe(BODY);
+    expect(h.head).toEqual({ agentMail: "2.6.0", name: "pi", bytes, items: 1, more: 0 });
+    expect(log.read()).toBe("");
+    expect(await h.take()).toBe(true);
+    expect(log.read()).toBe("committed\n");
+    expect(await h.take()).toBe(false);
+  });
+
+  test("refuse() closes the input, so agent-mail puts the claims back", async () => {
+    const log = logFile();
+    const h = await handoverAgentMail(FAKE, ["read"], { env: env("handover", { FAKE_HEAD: head(bytes), FAKE_BODY: BODY, FAKE_LOG: log.path }) });
+    expect(h.kind).toBe("delivery");
+    if (h.kind !== "delivery") return;
+    await h.refuse();
+    expect(log.read()).toBe("put back\n");
+    expect(await h.take()).toBe(false);
+    expect(log.read()).toBe("put back\n");
+  });
+
+  test("a delivery nobody decides on goes back by itself", async () => {
+    const log = logFile();
+    const h = await handoverAgentMail(FAKE, ["read"], {
+      env: env("handover", { FAKE_HEAD: head(bytes), FAKE_BODY: BODY, FAKE_LOG: log.path }),
+      decideMs: 100,
+    });
+    expect(h.kind).toBe("delivery");
+    const end = Date.now() + 3_000;
+    while (log.read() === "" && Date.now() < end) await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(log.read()).toBe("put back\n");
+    if (h.kind === "delivery") expect(await h.take()).toBe(false);
+  });
+
+  test("a commit that agent-mail did not make is not counted as taken", async () => {
+    const log = logFile();
+    const h = await handoverAgentMail(FAKE, ["read"], {
+      env: env("handover", { FAKE_HEAD: head(bytes), FAKE_BODY: BODY, FAKE_LOG: log.path, FAKE_EXIT: "1" }),
+    });
+    expect(h.kind).toBe("delivery");
+    if (h.kind === "delivery") expect(await h.take()).toBe(false);
+  });
+
+  test("bytes 0 is an empty read: nothing to take", async () => {
+    const h = await handoverAgentMail(FAKE, ["read"], { env: env("json", { FAKE_JSON: head(0, 0) }) });
+    expect(h).toEqual({ kind: "empty", head: { agentMail: "2.6.0", name: "pi", bytes: 0, items: 0, more: 0 } });
+  });
+
+  test("a refusal, a first line that is not the contract's, and a status without output are failures", async () => {
+    const refusal = JSON.stringify({ v: 1, agent_mail: "2.6.0", name: "pi", error: "not_reader", problem: "another reader holds it" });
+    const refused = await handoverAgentMail(FAKE, ["read"], { env: env("json", { FAKE_JSON: refusal }) });
+    expect(refused).toMatchObject({ kind: "failed", reason: "not reader: another reader holds it" });
+    const odd = await handoverAgentMail(FAKE, ["read"], { env: env("json", { FAKE_JSON: "agent-mail: no mail for pi" }) });
+    expect(odd).toMatchObject({ kind: "failed", reason: "agent-mail's answer was not understood (the status is not JSON)" });
+    const usage = await handoverAgentMail(FAKE, ["read"], { env: env("exit2") });
+    expect(usage).toMatchObject({ kind: "failed", reason: null, result: { code: 2 } });
+    const missing = await handoverAgentMail("/nonexistent/agent-mail", ["read"]);
+    expect(missing.kind).toBe("failed");
+    if (missing.kind === "failed") expect(missing.result.spawnError).not.toBeNull();
+  });
+
+  test("a delivery larger than the cap, one cut short, and one that never comes are failures, and the child ends", async () => {
+    const log = logFile();
+    const big = await handoverAgentMail(FAKE, ["read"], { env: env("handover", { FAKE_HEAD: head(999_999), FAKE_BODY: BODY, FAKE_LOG: log.path }) });
+    expect(big).toMatchObject({ kind: "failed", result: { truncated: true } });
+    const short = await handoverAgentMail(FAKE, ["read"], { env: env("json", { FAKE_JSON: head(500) }) });
+    expect(short.kind).toBe("failed");
+    const slow = await handoverAgentMail(FAKE, ["read", "slow-marker"], {
+      env: env("handover", { FAKE_HEAD: head(500), FAKE_BODY: BODY, FAKE_LOG: log.path, FAKE_STALL: "1" }),
+      timeoutMs: 200,
+    });
+    expect(slow).toMatchObject({ kind: "failed", result: { timedOut: true } });
+    const probe = `${literal(FAKE)} read slow-marker$`;
+    const end = Date.now() + 4_000;
+    while (!nothingMatches(probe) && Date.now() < end) await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(nothingMatches(probe)).toBe(true);
+  });
+
+  test("an aborted run fails at once, and one aborted before it starts runs nothing", async () => {
+    const aborter = new AbortController();
+    const log = logFile();
+    const pending = handoverAgentMail(FAKE, ["read"], {
+      env: env("handover", { FAKE_HEAD: head(500), FAKE_BODY: BODY, FAKE_LOG: log.path, FAKE_STALL: "1" }),
+      signal: aborter.signal,
+    });
+    setTimeout(() => aborter.abort(), 100);
+    expect(await pending).toMatchObject({ kind: "failed", result: { aborted: true } });
+    expect(await handoverAgentMail(FAKE, ["read"], { signal: aborter.signal })).toMatchObject({ kind: "failed", result: { aborted: true } });
+  });
+});
+
+describe("startDoorbell with hold", () => {
+  test("adds --hold before --parent", async () => {
+    const lines: string[] = [];
+    await new Promise<void>((resolve) => {
+      startDoorbell(FAKE, 4242, (line) => lines.push(line), () => resolve(), { env: env("args"), hold: true });
+    });
+    expect(lines).toEqual(["watch --doorbell --forever --hold --parent 4242"]);
   });
 });

@@ -1,8 +1,11 @@
-// The two ways the extension runs agent-mail: one short command at a time
-// (pending), with a deadline and an output cap, and the long-lived doorbell,
-// whose stdout lines it hands on whole. Neither uses a shell.
+// The three ways the extension runs agent-mail: one short command at a time
+// (pending), with a deadline and an output cap; the long-lived doorbell, whose
+// stdout lines it hands on whole; and a handover read, which prints a delivery
+// and commits it only once the extension says it took it. None uses a shell.
 
 import { type ChildProcess, spawn } from "node:child_process";
+
+import { type HandoverHead, parseHandoverHead } from "./contract.ts";
 
 export const RUN_TIMEOUT_MS = 10_000;
 export const RUN_MAX_BYTES = 65_536;
@@ -67,9 +70,9 @@ export interface RunOptions {
 
 // Each child leads its own process group, so stopping it also stops anything
 // it started, and nothing is left holding its stdout open.
-function launch(bin: string, args: readonly string[], env: NodeJS.ProcessEnv | undefined): ChildProcess | string {
+function launch(bin: string, args: readonly string[], env: NodeJS.ProcessEnv | undefined, input = false): ChildProcess | string {
   try {
-    return spawn(bin, [...args], { stdio: ["ignore", "pipe", "ignore"], env: env ?? process.env, detached: true });
+    return spawn(bin, [...args], { stdio: [input ? "pipe" : "ignore", "pipe", "ignore"], env: env ?? process.env, detached: true });
   } catch (error) {
     return error instanceof Error ? error.message : String(error);
   }
@@ -157,6 +160,8 @@ export interface DoorbellHandle {
 export interface DoorbellOptions {
   env?: NodeJS.ProcessEnv;
   maxLine?: number;
+  /** Add --hold (agent-mail 2.6): the doorbell keeps the name's reader lock for PARENT's session. */
+  hold?: boolean;
 }
 
 /**
@@ -191,7 +196,7 @@ export function startDoorbell(
       // As above.
     }
   };
-  const child = launch(bin, ["watch", "--doorbell", "--forever", "--parent", String(parentPid)], opts.env);
+  const child = launch(bin, ["watch", "--doorbell", "--forever", ...(opts.hold ? ["--hold"] : []), "--parent", String(parentPid)], opts.env);
   if (typeof child === "string") {
     queueMicrotask(() => finish(null, null));
     return { pid: undefined, stop() {} };
@@ -229,4 +234,186 @@ export function startDoorbell(
       if (!exited) terminate(child);
     },
   };
+}
+
+export const HANDOVER_TIMEOUT_MS = 25_000;
+export const HANDOVER_MAX_BYTES = 262_144;
+/** How long a delivery may wait to be taken or refused; agent-mail itself gives up after 30 s. */
+export const HANDOVER_DECIDE_MS = 20_000;
+const HANDOVER_CLOSE_MS = 15_000;
+
+/**
+ * What `agent-mail read NAME --handover` gave. A delivery's text is agent-mail's own (the list
+ * line, the banner, the frames). agent-mail commits it only after take(); refuse() puts every
+ * claim back. One of the two must be called; otherwise the claims go back by themselves.
+ */
+export type Handover =
+  | { kind: "delivery"; head: HandoverHead; text: string; take(): Promise<boolean>; refuse(): Promise<void> }
+  | { kind: "empty"; head: HandoverHead }
+  | { kind: "failed"; result: RunResult; reason: string | null };
+
+export interface HandoverOptions extends RunOptions {
+  decideMs?: number;
+}
+
+/** Run a handover read (see Handover). Never rejects. */
+export function handoverAgentMail(bin: string, args: readonly string[], opts: HandoverOptions = {}): Promise<Handover> {
+  const timeoutMs = opts.timeoutMs ?? HANDOVER_TIMEOUT_MS;
+  const maxBytes = opts.maxBytes ?? HANDOVER_MAX_BYTES;
+  return new Promise((resolve) => {
+    const result = (change: Partial<RunResult> = {}): RunResult => ({
+      code: null,
+      signal: null,
+      stdout: "",
+      timedOut: false,
+      truncated: false,
+      aborted: false,
+      spawnError: null,
+      ...change,
+    });
+    if (opts.signal?.aborted) {
+      resolve({ kind: "failed", result: result({ aborted: true }), reason: null });
+      return;
+    }
+    const child = launch(bin, args, opts.env, true);
+    if (typeof child === "string") {
+      resolve({ kind: "failed", result: result({ spawnError: child }), reason: null });
+      return;
+    }
+    let data = Buffer.alloc(0);
+    let head: HandoverHead | null = null;
+    let resolved = false;
+    let closed = false;
+    let exit: { code: number | null; signal: string | null } = { code: null, signal: null };
+    const closeWaiters: Array<() => void> = [];
+    const whenClosed = (ms: number): Promise<void> =>
+      new Promise((done) => {
+        if (closed) {
+          done();
+          return;
+        }
+        const timer = setTimeout(() => {
+          terminate(child);
+          done();
+        }, ms);
+        closeWaiters.push(() => {
+          clearTimeout(timer);
+          done();
+        });
+      });
+    const endInput = () => {
+      try {
+        child.stdin?.end();
+      } catch {
+        // The child may have gone already.
+      }
+    };
+    // A closed input makes agent-mail put its claims back; killing it comes second.
+    const giveUp = () => {
+      endInput();
+      setTimeout(() => {
+        if (!closed) terminate(child);
+      }, KILL_GRACE_MS).unref();
+    };
+    const settle = (value: Handover) => {
+      if (resolved) return;
+      resolved = true;
+      clearTimeout(timer);
+      resolve(value);
+    };
+    const fail = (change: Partial<RunResult>, reason: string | null = null) => {
+      giveUp();
+      settle({ kind: "failed", result: result({ stdout: data.toString("utf8").slice(0, 512), ...change }), reason });
+    };
+    const timer = setTimeout(() => fail({ timedOut: true }), timeoutMs);
+    const onAbort = () => {
+      if (resolved) giveUp();
+      else fail({ aborted: true });
+    };
+    opts.signal?.addEventListener("abort", onAbort, { once: true });
+    child.stdin?.on("error", () => {});
+    const advance = () => {
+      if (resolved) return;
+      if (head === null) {
+        const end = data.indexOf(0x0a);
+        if (end < 0) {
+          if (data.length > MAX_LINE) fail({ truncated: true });
+          return;
+        }
+        const parsed = parseHandoverHead(data.subarray(0, end).toString("utf8"));
+        if (parsed.kind !== "ok") {
+          fail({}, parsed.kind === "error" ? `${parsed.error.replace(/_/g, " ")}: ${parsed.problem}` : `agent-mail's answer was not understood (${parsed.reason})`);
+          return;
+        }
+        if (parsed.head.bytes > maxBytes) {
+          fail({ truncated: true });
+          return;
+        }
+        head = parsed.head;
+        data = data.subarray(end + 1);
+      }
+      if (head.bytes === 0) return; // Nothing to take: the close settles it.
+      if (data.length < head.bytes) return;
+      const text = data.subarray(0, head.bytes).toString("utf8");
+      let decided = false;
+      const undecided = setTimeout(() => {
+        if (!decided) {
+          decided = true;
+          giveUp();
+        }
+      }, opts.decideMs ?? HANDOVER_DECIDE_MS);
+      undecided.unref?.();
+      settle({
+        kind: "delivery",
+        head,
+        text,
+        async take() {
+          if (decided || closed) return false;
+          decided = true;
+          clearTimeout(undecided);
+          try {
+            child.stdin?.write("ok\n");
+          } catch {
+            // Counted below: a child that did not take the line does not exit 0.
+          }
+          endInput();
+          await whenClosed(HANDOVER_CLOSE_MS);
+          return closed && exit.code === 0;
+        },
+        async refuse() {
+          if (decided) return;
+          decided = true;
+          clearTimeout(undecided);
+          endInput();
+          await whenClosed(KILL_GRACE_MS * 5);
+        },
+      });
+    };
+    child.stdout?.on("data", (chunk: Buffer) => {
+      if (resolved) return;
+      data = Buffer.concat([data, chunk]);
+      if (data.length > maxBytes + MAX_LINE) {
+        fail({ truncated: true });
+        return;
+      }
+      advance();
+    });
+    child.on("error", (error) => {
+      if (child.pid === undefined) {
+        closed = true;
+        settle({ kind: "failed", result: result({ spawnError: error.message }), reason: null });
+      }
+    });
+    child.on("close", (code, signal) => {
+      closed = true;
+      exit = { code, signal };
+      opts.signal?.removeEventListener("abort", onAbort);
+      for (const waiter of closeWaiters.splice(0)) waiter();
+      if (resolved) return;
+      advance();
+      if (resolved) return;
+      if (head !== null && head.bytes === 0 && code === 0) settle({ kind: "empty", head });
+      else settle({ kind: "failed", result: result({ code, signal, stdout: data.toString("utf8").slice(0, 512) }), reason: null });
+    });
+  });
 }

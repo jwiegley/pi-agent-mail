@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { isMailName, parseRingLine, parseStatus } from "../src/contract.ts";
+import { isMailName, parseHandoverHead, parseRingLine, parseStatus, parseTaken, versionAtLeast } from "../src/contract.ts";
 
 const SUCCESS = {
   v: 1,
@@ -173,4 +173,65 @@ describe("parseRingLine", () => {
       expect(parseRingLine(text)).toBeNull();
     });
   }
+});
+
+describe("parseHandoverHead", () => {
+  const head = (change: Record<string, unknown> = {}) => JSON.stringify({ v: 1, agent_mail: "2.6.0", name: "pi", bytes: 120, items: 2, more: 1, ...change });
+
+  test("reads the size line of a handover", () => {
+    expect(parseHandoverHead(head())).toEqual({ kind: "ok", head: { agentMail: "2.6.0", name: "pi", bytes: 120, items: 2, more: 1 } });
+    expect(parseHandoverHead(`${head({ bytes: 0, items: 0, more: 0 })}\n`)).toMatchObject({ kind: "ok", head: { bytes: 0 } });
+  });
+
+  test("a refusal is an error with its problem", () => {
+    const refusal = JSON.stringify({ v: 1, agent_mail: "2.6.0", name: "pi", error: "not_reader", problem: "another reader holds it" });
+    expect(parseHandoverHead(refusal)).toEqual({ kind: "error", error: "not_reader", problem: "another reader holds it" });
+  });
+
+  test("anything else is refused whole", () => {
+    for (const bad of [
+      "agent-mail: no mail for pi",
+      head({ v: 2 }),
+      head({ bytes: -1 }),
+      head({ bytes: "120" }),
+      head({ items: 1.5 }),
+      head({ name: "Bad_Name" }),
+      JSON.stringify({ v: 1, agent_mail: "2.6.0", name: "pi", bytes: 1, items: 1 }),
+    ]) {
+      expect(parseHandoverHead(bad).kind).toBe("invalid");
+    }
+  });
+});
+
+describe("parseTaken", () => {
+  const answer = (change: Record<string, unknown> = {}) => JSON.stringify({ v: 1, agent_mail: "2.6.0", name: "mail-dev", host: "hera", by: null, taken: null, ...change });
+
+  test("a free name, and a name in use with what uses it", () => {
+    expect(parseTaken(answer())).toEqual({ kind: "free", name: "mail-dev" });
+    for (const by of ["lock", "doorbell", "host"] as const) {
+      expect(parseTaken(answer({ by, taken: "another session \u001b[31mreads it" }))).toEqual({ kind: "taken", name: "mail-dev", by, why: "another session reads it" });
+    }
+  });
+
+  test("a reserved or invalid name is an error with agent-mail's words", () => {
+    const refusal = JSON.stringify({ v: 1, agent_mail: "2.6.0", name: null, error: "reserved_name", problem: "the mailbox name 'agent-mail' is reserved" });
+    expect(parseTaken(refusal)).toEqual({ kind: "error", error: "reserved_name", problem: "the mailbox name 'agent-mail' is reserved" });
+  });
+
+  test("anything else is refused whole", () => {
+    for (const bad of ["", "usage: agent-mail", answer({ by: "magic", taken: "x" }), answer({ by: "lock" }), answer({ taken: 7, by: "lock" }), answer({ name: null })]) {
+      expect(parseTaken(bad).kind).toBe("invalid");
+    }
+  });
+});
+
+describe("versionAtLeast", () => {
+  test("compares major and minor", () => {
+    expect(versionAtLeast("2.6.0", 2, 6)).toBe(true);
+    expect(versionAtLeast("2.10.3", 2, 6)).toBe(true);
+    expect(versionAtLeast("3.0.0", 2, 6)).toBe(true);
+    expect(versionAtLeast("2.5.9", 2, 6)).toBe(false);
+    expect(versionAtLeast("1.9.0", 2, 6)).toBe(false);
+    expect(versionAtLeast("2.6", 2, 6)).toBe(false);
+  });
 });

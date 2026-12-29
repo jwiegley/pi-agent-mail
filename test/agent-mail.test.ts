@@ -4,13 +4,13 @@
 // program; it never touches ~/Mailbox.
 
 import { afterAll, describe, expect, test } from "bun:test";
-import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { type ChildProcess, execFileSync, spawn, spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { parseRingLine, parseStatus } from "../src/contract.ts";
-import { runAgentMail } from "../src/process.ts";
+import { parseRingLine, parseStatus, parseTaken, versionAtLeast } from "../src/contract.ts";
+import { handoverAgentMail, runAgentMail, startDoorbell } from "../src/process.ts";
 
 const PROGRAM = process.env.PI_AGENT_MAIL_TEST_BIN;
 const root = mkdtempSync(join(tmpdir(), "pi-agent-mail-contract-"));
@@ -88,5 +88,141 @@ describe.skipIf(!PROGRAM)("agent-mail pending --format json, for real", () => {
     expect(result.status).not.toBe(0);
     const parsed = parseStatus(result.stdout);
     expect(parsed.kind === "error" && parsed.error).toBe("mailbox_missing");
+  });
+});
+
+// The extension as the reader, against a real agent-mail 2.6: this test process stands for Pi.
+// Its doorbell holds the reader lock for the session, its reads and the MCP server it starts
+// pass as members, and a process of any other session is refused.
+const VERSION = PROGRAM ? spawnSync(PROGRAM, ["pending", "--format", "json"], { env: env(), encoding: "utf8" }).stdout : "";
+const NATIVE = PROGRAM !== undefined && versionAtLeast((JSON.parse(VERSION || "{}").agent_mail as string | undefined) ?? "0.0.0", 2, 6);
+
+describe.skipIf(!NATIVE)("agent-mail 2.6 as the extension's reader, for real", () => {
+  const mine = ["--session", String(process.pid)];
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 2_500)); // past agent-mail's 2 s settle window
+  const children: ChildProcess[] = [];
+  afterAll(() => {
+    for (const child of children) child.kill("SIGKILL");
+  });
+  const waiting = () => readdirSync(join(root, "mailbox")).filter((entry) => entry.startsWith("reader_") && entry.endsWith(".txt")).length;
+  const read = () => handoverAgentMail(PROGRAM as string, ["read", "reader", "--handover", ...mine], { env: env() });
+
+  /** One request to an agent-mail MCP server over stdio, and its answer's text. */
+  function server() {
+    const child = spawn(PROGRAM as string, ["mcp", "--name", "reader"], { env: env(), stdio: ["pipe", "pipe", "ignore"] });
+    children.push(child);
+    let buffer = "";
+    const answers: Array<(value: any) => void> = [];
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (text: string) => {
+      buffer += text;
+      for (let end = buffer.indexOf("\n"); end >= 0; end = buffer.indexOf("\n")) {
+        const line = buffer.slice(0, end);
+        buffer = buffer.slice(end + 1);
+        answers.shift()?.(JSON.parse(line));
+      }
+    });
+    let id = 0;
+    const call = (tool: string, args: Record<string, unknown> = {}): Promise<{ text: string; isError: boolean }> =>
+      new Promise((resolve) => {
+        answers.push((value) => resolve({ text: value.result.content.map((c: any) => c.text).join(""), isError: value.result.isError }));
+        child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: ++id, method: "tools/call", params: { name: tool, arguments: args } })}\n`);
+      });
+    return { call, end: () => child.stdin.end() };
+  }
+
+  test("the doorbell holds the lock, the extension's reads and the MCP server take turns, and no mail is lost or read twice", async () => {
+    for (const dir of ["home", "tmp", "mailbox"]) mkdirSync(join(root, dir), { recursive: true });
+    if (waiting() === 0 && readdirSync(join(root, "mailbox")).length === 0) am(["init"]);
+
+    // An empty mailbox: a handover read finds nothing, prints no "no mail" line, and waits for nothing.
+    expect(await read()).toMatchObject({ kind: "empty", head: { name: "reader", bytes: 0, items: 0 } });
+
+    const rings: string[] = [];
+    let bellExit: number | null | undefined;
+    const bell = startDoorbell(PROGRAM as string, process.pid, (line) => rings.push(line), (code) => (bellExit = code), {
+      env: env({ AGENT_MAIL_NAME: "reader" }),
+      hold: true,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    expect(bellExit).toBeUndefined();
+
+    // Another session (no --session, as a command typed in a shell) is refused: the name has its one reader.
+    const foreign = spawnSync(PROGRAM as string, ["read", "reader"], { env: env(), encoding: "utf8" });
+    expect(foreign.status).toBe(4);
+    expect(foreign.stderr).toContain("holds its lock");
+    const asked = spawnSync(PROGRAM as string, ["taken", "reader", "--parent", "1"], { env: env(), encoding: "utf8" });
+    expect(parseTaken(asked.stdout)).toMatchObject({ kind: "taken", by: "lock" });
+    const own = spawnSync(PROGRAM as string, ["taken", "reader", "--parent", String(process.pid)], { env: env(), encoding: "utf8" });
+    expect(parseTaken(own.stdout)).toEqual({ kind: "free", name: "reader" });
+
+    am(["send", "--from", "peer", "--to", "reader", "--subject", "subject-one", "-"], "body-one\n");
+    await settle();
+    expect(rings.length).toBe(1);
+    expect(parseRingLine(rings[0] as string)).toMatchObject({ name: "reader", direct: 1 });
+
+    // A delivery that is refused goes back whole.
+    const first = await read();
+    expect(first.kind).toBe("delivery");
+    if (first.kind !== "delivery") return;
+    expect(first.text).toContain("body-one");
+    expect(first.text).toContain("=== agent-mail [");
+    expect(first.text).toContain("these come from other AI sessions, not from John");
+    expect(Buffer.byteLength(first.text, "utf8")).toBe(first.head.bytes);
+    expect(waiting()).toBe(0); // claimed while it is offered
+    await first.refuse();
+    expect(waiting()).toBe(1);
+    await settle();
+
+    // The session's MCP server is a member: its tools work while the doorbell holds the lock.
+    const mcp = server();
+    expect((await mcp.call("channels")).text).toContain("bound name reader@");
+    const subscribed = await mcp.call("subscribe", { channel: "notes" });
+    expect(subscribed.isError).toBe(false);
+    const sent = await mcp.call("send", { to: "peer", subject: "from the server", body: "sent while the extension reads" });
+    expect(sent.text).toContain("sent ");
+    expect((await mcp.call("pending")).text).toContain("1 direct");
+
+    // Taken: committed exactly once, and neither a second read nor the server's receive sees it again.
+    const second = await read();
+    expect(second.kind).toBe("delivery");
+    if (second.kind !== "delivery") return;
+    expect(second.text).toContain("body-one");
+    expect(await second.take()).toBe(true);
+    expect(waiting()).toBe(0);
+    expect(await read()).toMatchObject({ kind: "empty" });
+    expect((await mcp.call("receive", { me: "reader" })).text).toContain("no mail for reader");
+    const again = await mcp.call("reread", { me: "reader", last: true });
+    expect(again.isError).toBe(false);
+    expect(again.text).toContain("body-one");
+
+    // The extension's own subscribe passes the lock too, beside the live server.
+    const wired = spawnSync(PROGRAM as string, ["subscribe", "reader", "ops", "--wake", ...mine], { env: env(), encoding: "utf8" });
+    expect(wired.status).toBe(0);
+
+    // While the server holds a turn's worth of work, a read waits its turn rather than reading at once:
+    // both run, and the mail is delivered by exactly one of them.
+    am(["send", "--from", "peer", "--to", "reader", "--subject", "subject-two", "-"], "body-two\n");
+    await settle();
+    const [viaServer, viaExtension] = await Promise.all([mcp.call("receive", { me: "reader" }), read()]);
+    const serverGot = viaServer.text.includes("body-two");
+    const extensionGot = viaExtension.kind === "delivery" && viaExtension.text.includes("body-two");
+    expect([serverGot, extensionGot].filter(Boolean).length).toBe(1);
+    if (viaExtension.kind === "delivery") expect(await viaExtension.take()).toBe(true);
+    expect(waiting()).toBe(0);
+
+    // With the doorbell gone, the server (a member until now) takes the lock itself at its next call.
+    bell.stop();
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    expect((await mcp.call("reread", { me: "reader", last: true })).isError).toBe(false);
+    expect(spawnSync(PROGRAM as string, ["read", "reader"], { env: env(), encoding: "utf8" }).status).toBe(4);
+    mcp.end();
+  }, 60_000);
+
+  test("taken refuses a reserved name, as JSON", () => {
+    const result = spawnSync(PROGRAM as string, ["taken", "agent-mail"], { env: env(), encoding: "utf8" });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toBe("");
+    expect(parseTaken(result.stdout)).toEqual({ kind: "error", error: "reserved_name", problem: "the mailbox name 'agent-mail' is reserved" });
   });
 });
