@@ -10,7 +10,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 import { type Config, Controller, type Deps, type ProcessSlot } from "./controller.ts";
-import { handoverAgentMail, runAgentMail, sessionEnvironment, startDoorbell } from "./process.ts";
+import { handoverAgentMail, runAgentMail, sessionEnvironment, startDoorbell, startedBy } from "./process.ts";
 import { deliveryLine, type Theme } from "./render.ts";
 import { guardBash } from "./tools.ts";
 
@@ -213,6 +213,7 @@ export function createAgentMailExtension(options: AgentMailOptions = {}): (pi: E
         run: (args, unbound) => runAgentMail(bin, args, { env: environment(unbound), signal: aborter.signal }),
         handover: (args) => handoverAgentMail(bin, args, { env: environment(), signal: aborter.signal }),
         startDoorbell: (onLine, onExit, hold) => startDoorbell(bin, process.pid, onLine, onExit, { env: environment(), hold }),
+        startedByPi: (pid) => startedBy(pid, process.pid),
         // Monotonic, so a clock step never stretches the cooldown; the hand-over between
         // runtimes stays inside this process, where it is comparable.
         now: () => performance.now(),

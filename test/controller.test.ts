@@ -67,6 +67,7 @@ function harness(script: Script, config: Partial<Config> = {}, slot: ProcessSlot
   let reader: Reader = () => {
     throw new Error("unexpected handover");
   };
+  let own: (pid: number) => boolean | null = () => null;
   let depCalls = 0;
   const count = <T>(value: T): T => {
     depCalls++;
@@ -96,6 +97,7 @@ function harness(script: Script, config: Partial<Config> = {}, slot: ProcessSlot
         },
       };
     },
+    startedByPi: async (pid) => own(pid),
     now: () => now,
     setTimeout: (fn, ms) => {
       count(0);
@@ -158,6 +160,9 @@ function harness(script: Script, config: Partial<Config> = {}, slot: ProcessSlot
     },
     get depCalls() {
       return depCalls;
+    },
+    setOwn(value: (pid: number) => boolean | null) {
+      own = value;
     },
     setIdle(value: boolean) {
       idle = value;
@@ -237,7 +242,7 @@ describe("activation", () => {
     expect(h.statuses.every((s) => s === undefined)).toBe(true);
     expect(h.timers.size).toBe(0);
     expect(await h.controller.command("")).toBe(
-      "agent-mail: inactive (no mailbox name for this session)\nagent-mail says: the no_identity problem\nname this session: /mailbox NAME [+topic ...]",
+      "agent-mail: inactive (no mailbox name for this session)\nagent-mail says: no usable name was found for this session (agent-mail's own words are not shown here)\nname this session: /mailbox NAME [+topic ...]",
     );
   });
 
@@ -1125,24 +1130,31 @@ describe("/mailbox: the join line, wired by the extension", () => {
     }
   });
 
+  const RELOAD = "/reload this Pi session, and restart it if the same process still holds the lock";
+  const OTHER = (name: string) => `another reader of ${name} (an \`agent-mail read\` or \`watch\` in a shell, a second session with this name, or a process that an earlier Pi of this session left behind)`;
+  const PS = (pid: number) => `\`ps -p ${pid} -o pid,ppid,lstart,command\` in a shell shows the holder`;
+  const HELD = (pid: number, session = "") => said(`agent-mail: another reader of pi holds its lock (${pid}@hera${session}); if that is your MCP server, use its receive and subscribe tools\n`, 4);
+  const RUNTIME = "agent-mail keeps its lock files in its runtime directory (`$AGENT_MAIL_RUNTIME_DIR`, else `/tmp/agent-mail-<your uid>`): it must be a directory of yours with mode 0700, and the files in it yours";
+
   test("the next step follows how the step failed", async () => {
-    const RELOAD = "/reload this Pi session, and restart it if /mail still names the old agent-mail version";
+    const VERSIONS = "/reload this Pi session, and restart it if /mail still names the old agent-mail version";
     const cases: Array<[RunResult, string, string]> = [
-      [
-        said("agent-mail: another reader of pi holds its lock (7@hera session 99); if that is your MCP server, use its receive and subscribe tools\n", 4),
-        "why: agent-mail exited 4: process 7 on hera holds pi's reader lock, for the session of process 99",
-        `next: \`ps -p 7 -o pid,ppid,lstart,command\` in a shell shows the holder. If it is this session's own agent-mail server or doorbell, left from before a switch, /reload this Pi session, and restart it if the same process still holds the lock. If it is another reader of pi (an \`agent-mail read\` or \`watch\` in a shell, or a second session with this name), stop that one. Then ${AGAIN}.`,
-      ],
-      [said("agent-mail: another reader of pi holds its lock (unknown (Permission denied))\n", 4), "why: agent-mail exited 4: another process holds pi's reader lock", "next: If it is this session's own agent-mail server or doorbell, left from before a switch, /reload this Pi session"],
       [
         said("agent-mail: another agent-mail process of this session is reading pi's mail; try again shortly\n", 4),
         "why: agent-mail exited 4: another agent-mail process of this session has pi's mail in hand just now",
         `next: wait a moment, then ${AGAIN}. This session's own agent-mail was reading or writing pi's mail.`,
       ],
+      // A turn lock that cannot be opened is a fault of its file: waiting does not cure it.
+      [
+        said("agent-mail: cannot take pi's turn lock: Permission denied\n", 4),
+        "why: agent-mail exited 4: agent-mail could not open pi's turn lock file (a fault of the file, not a busy reader)",
+        `next: ${RUNTIME}. Put that right, then ${AGAIN}.`,
+      ],
+      [said("agent-mail: cannot use the runtime directory /tmp/agent-mail-501: Permission denied\n"), "why: agent-mail exited 1: agent-mail cannot use its runtime directory", `next: ${RUNTIME}. Put that right, then ${AGAIN}.`],
       [
         said("usage: agent-mail subscribe\nagent-mail: error: unrecognized arguments: --session 4242\n", 2),
         "why: agent-mail exited 2: this agent-mail does not know the option --session",
-        `next: this agent-mail and this extension are of different versions (/mail names agent-mail's): ${RELOAD}; then ${AGAIN}.`,
+        `next: this agent-mail and this extension are of different versions (/mail names agent-mail's): ${VERSIONS}; then ${AGAIN}.`,
       ],
       [said("agent-mail: pi already has 20 subscriptions; at most 20\n"), "why: agent-mail exited 1: pi already has 20 subscriptions, and agent-mail allows 20", "next: name fewer topics"],
       [said("agent-mail: the channel name 'a' is reserved\n"), "why: agent-mail exited 1: the channel name a is reserved", "next: choose another channel name"],
@@ -1161,6 +1173,51 @@ describe("/mailbox: the join line, wired by the extension", () => {
       expect(text).toContain(`${why}\n`);
       expect(text).toContain("done before it: dropped +old, +fleet\nnot done: +a\n");
       expect(text).toContain(next);
+    }
+  });
+
+  test("a held reader lock is called this session's own, or another reader's, only when the process table says so", async () => {
+    const cases: Array<[RunResult, boolean | null, string, string]> = [
+      [
+        HELD(7, " session 99"),
+        true,
+        "why: agent-mail exited 4: process 7 on hera holds pi's reader lock, for the session of process 99; this Pi started that process",
+        `next: the holder is this session's own agent-mail server or doorbell, most likely left from before a switch: ${RELOAD}. Then ${AGAIN}.`,
+      ],
+      [
+        HELD(7),
+        false,
+        "why: agent-mail exited 4: process 7 on hera holds pi's reader lock; that process does not descend from this Pi",
+        `next: ${PS(7)}. It does not descend from this Pi process, so it is ${OTHER("pi")}: stop that one. Then ${AGAIN}.`,
+      ],
+      [
+        HELD(7),
+        null,
+        "why: agent-mail exited 4: process 7 on hera holds pi's reader lock",
+        `next: ${PS(7)}. Whose it is could not be established here. If it is this session's own agent-mail server or doorbell, ${RELOAD}. If it is ${OTHER("pi")}, stop that one. Then ${AGAIN}.`,
+      ],
+      // A lock whose line names no process: nothing is asked of the process table, and nothing is asserted.
+      [
+        said("agent-mail: another reader of pi holds its lock (unknown (Permission denied))\n", 4),
+        true,
+        "why: agent-mail exited 4: another process holds pi's reader lock",
+        `next: Whose it is could not be established here. If it is this session's own agent-mail server or doorbell, ${RELOAD}. If it is ${OTHER("pi")}, stop that one. Then ${AGAIN}.`,
+      ],
+    ];
+    for (const [result, own, why, next] of cases) {
+      const h = harness(keeping(refuse("a", result), "2.6.0"));
+      const asked: number[] = [];
+      h.setOwn((pid) => {
+        asked.push(pid);
+        return own;
+      });
+      await h.controller.start("tui");
+      const pending = h.controller.mailbox("pi +a");
+      for (let i = 0; i < 8; i++) await h.advance(500);
+      const text = await pending;
+      expect(text.split("\n").slice(0, 5)).toEqual(["agent-mail: subscribe +a failed; the wiring stopped there.", why, "done before it: dropped +old, +fleet", "not done: +a", next]);
+      expect(asked).toEqual(why.includes("process 7") ? [7] : []);
+      expect(h.wakes.length).toBe(0);
     }
   });
 
@@ -1227,10 +1284,8 @@ describe("/mailbox: the join line, wired by the extension", () => {
     expect(text).not.toContain("done before it");
   });
 
-  test("before agent-mail 2.6, a held lock names what is left and its holder, whoever was asked", async () => {
-    const HELD = said("agent-mail: another reader of pi holds its lock (812@hera); if that is your MCP server, use its receive and subscribe tools\n", 4);
-    const PS = "the lock's holder is process 812 on hera: `ps -p 812 -o pid,ppid,lstart,command` in a shell shows whether it is this session's own agent-mail server, which lets go some minutes after the agent's last mail call, or another reader of pi, which must be stopped before /mailbox can wire anything.";
-    const join = async (prepare: (h: ReturnType<typeof harness>) => void, result = HELD) => {
+  test("before agent-mail 2.6, the agent is asked to finish only through a lock that is not known to be another reader's, and the notice says what was established", async () => {
+    const join = async (prepare: (h: ReturnType<typeof harness>) => void, result = HELD(812)) => {
       const h = harness(keeping(refuse("a", result)));
       await h.controller.start("tui");
       prepare(h);
@@ -1238,22 +1293,92 @@ describe("/mailbox: the join line, wired by the extension", () => {
       for (let i = 0; i < 8; i++) await h.advance(500);
       return { h, text: await pending };
     };
-    const asked = await join(() => {});
-    expect(asked.text.split("\n")).toEqual([
-      "agent-mail: this session's own agent-mail server holds the mailbox lock, so the agent was asked to finish the wiring (2 calls).",
+    const SERVER = "this session's own agent-mail server (process 812, which this Pi started) holds the mailbox lock";
+    const LETS_GO = "the server lets go some minutes after the agent's last mail call; /mailbox then wires the line itself.";
+    const GUESS = "a process holds pi's reader lock, most likely this session's own agent-mail server, which was not confirmed";
+    const SHOWN = `${PS(812)}: if it is another reader of pi (an \`agent-mail read\` or \`watch\` in a shell, or a second session with this name), nothing here can wire the line until that one is stopped.`;
+
+    // The holder descends from this Pi: it is the session's own server, and the notice says so.
+    const own = await join((h) => h.setOwn(() => true));
+    expect(own.text.split("\n")).toEqual([
+      `agent-mail: ${SERVER}, so the agent was asked to finish the wiring (2 calls).`,
       "done before it: dropped +old, +fleet",
       "asked of the agent: +a, !+b; its answer says what each call did, and /mail shows the result.",
-      PS,
+      LETS_GO,
     ]);
-    expect(asked.h.wakes.length).toBe(1);
-    const busy = await join((h) => h.setIdle(false));
-    expect(busy.text).toContain("Pi is busy; run /mailbox again when the agent has settled.\ndone before it: dropped +old, +fleet\nnot done yet: +a, !+b\n" + PS);
+    expect(own.h.wakes.length).toBe(1);
+    expect(own.h.wakes[0].text).toContain("This session's own agent-mail server holds the mailbox lock, so finish the wiring through it.");
+    const busy = await join((h) => {
+      h.setOwn(() => true);
+      h.setIdle(false);
+    });
+    expect(busy.text).toBe(`agent-mail: ${SERVER}, and Pi is busy; run /mailbox again when the agent has settled.\ndone before it: dropped +old, +fleet\nnot done yet: +a, !+b\n${LETS_GO}`);
     expect(busy.h.wakes.length).toBe(0);
-    const toolless = await join((h) => h.setTools(["read", "bash"]));
-    expect(toolless.text).toContain("no agent-mail tool is in reach to ask it; try /mailbox again in a few minutes.\ndone before it: dropped +old, +fleet\nnot done yet: +a, !+b\n" + PS);
-    // A lock whose line names no process: the notice still says that it may be another reader's.
+    const toolless = await join((h) => {
+      h.setOwn(() => true);
+      h.setTools(["read", "bash"]);
+    });
+    expect(toolless.text).toContain(`agent-mail: ${SERVER}, and no agent-mail tool is in reach to ask it; try /mailbox again in a few minutes.\ndone before it: dropped +old, +fleet\nnot done yet: +a, !+b\n${LETS_GO}\n`);
+
+    // The holder does not descend from this Pi: it is another reader, which no call of the agent's can pass. Nothing is asked.
+    const other = await join((h) => h.setOwn(() => false));
+    expect(other.text.split("\n").slice(0, 5)).toEqual([
+      "agent-mail: subscribe +a failed; the wiring stopped there.",
+      "why: agent-mail exited 4: process 812 on hera holds pi's reader lock; that process does not descend from this Pi",
+      "done before it: dropped +old, +fleet",
+      "not done: +a, !+b",
+      `next: ${PS(812)}. It does not descend from this Pi process, so it is ${OTHER("pi")}: stop that one. Then ${AGAIN}.`,
+    ]);
+    expect(other.h.wakes.length).toBe(0);
+
+    // Whose the holder is could not be told: the agent is asked, and the notice claims no more than that.
+    const unknown = await join(() => {});
+    expect(unknown.text.split("\n")).toEqual([
+      `agent-mail: ${GUESS}, so the agent was asked to finish the wiring (2 calls).`,
+      "done before it: dropped +old, +fleet",
+      "asked of the agent: +a, !+b; its answer says what each call did, and /mail shows the result.",
+      SHOWN,
+    ]);
+    expect(unknown.h.wakes[0].text).toContain("A process holds this session's mailbox lock, most likely its own agent-mail server, so finish the wiring through it.");
+    expect(unknown.text).not.toContain("own agent-mail server holds");
+    // A lock whose line names no process.
     const unnamed = await join((h) => h.setIdle(false), refused(4));
-    expect(unnamed.text).toContain("not done yet: +a, !+b\nif /mailbox keeps answering this, another reader of pi may hold the lock (an `agent-mail read` or `watch` in a shell, or a second session with this name): stop that one, then run the same /mailbox line again.");
+    expect(unnamed.text).toBe(
+      `agent-mail: ${GUESS}, and Pi is busy; run /mailbox again when the agent has settled.\ndone before it: dropped +old, +fleet\nnot done yet: +a, !+b\n` +
+        "if /mailbox keeps answering this, another reader of pi may hold the lock (an `agent-mail read` or `watch` in a shell, or a second session with this name): stop that one, then run the same /mailbox line again.",
+    );
+  });
+
+  test("no words of agent-mail's JSON answers reach /mail or /mailbox either: a settings value in a refusal stays out", async () => {
+    const SECRET = "hunter2-sk-ant-0123456789abcdefghij";
+    const refusals: Array<[string, string, string]> = [
+      ["bad_setting", `max_bytes in /h/config.json is '${SECRET}'; it must be a whole number from 1000 to 24000`, "agent-mail refuses one of its settings (agent-mail's own words are not shown here; `agent-mail doctor` in a shell says them)"],
+      ["bad_config", `cannot read /h/${SECRET}/config.json: Expecting value: ${SECRET}`, "agent-mail cannot use its config file (agent-mail's own words are not shown here; `agent-mail doctor` in a shell says them)"],
+      ["mailbox_unreadable", `mailbox /h/${SECRET} cannot be read (Permission denied)`, "the mailbox directory cannot be read (agent-mail's own words are not shown here; `agent-mail doctor` in a shell says them)"],
+    ];
+    for (const [error, problem, shown] of refusals) {
+      const refusal = json({ v: 1, agent_mail: "2.6.0", name: "pi", error, problem }, 1);
+      // From the first probe on: the session is in error, and /mailbox cannot wire it.
+      const broken = harness(() => refusal);
+      await broken.controller.start("tui");
+      const texts = [await broken.controller.command(""), await broken.controller.mailbox("pi +a"), ...broken.statuses.map((text) => text ?? "")];
+      expect(texts[0]).toContain(`agent-mail says: ${shown}`);
+      expect(texts[1]).toContain(`agent-mail: /mailbox cannot wire this session now; nothing was changed\n`);
+      expect(texts[1]).toContain(`agent-mail says: ${shown}`);
+      // Later: a refresh fails, and a /mailbox step fails with the mailbox unreadable afterwards.
+      let failing = false;
+      const later = harness(keeping(refuse("a", said(`agent-mail: ${problem}\n`)), "2.6.0", () => (failing ? refusal : undefined)));
+      await later.controller.start("tui");
+      failing = true;
+      texts.push(await later.controller.mailbox("pi +a"));
+      await later.advance(30_000);
+      texts.push(await later.controller.command(""), ...later.statuses.map((text) => text ?? ""));
+      expect(texts.some((text) => text.includes(`the last refresh failed: ${error.replace(/_/g, " ")}: ${shown}`))).toBe(true);
+      for (const text of texts) {
+        expect(text).not.toContain(SECRET);
+        expect(text).not.toContain("/h/");
+      }
+    }
   });
 
   test("mail that already waits wakes the agent once the topics are wired", async () => {
@@ -1637,10 +1762,11 @@ describe("/mailbox NAME for a session whose title gives no name", () => {
 
   test("a name that another session on this host reads is refused, and nothing is bound", async () => {
     for (const by of ["lock", "doorbell"]) {
-      const { h, state } = nameless(RESERVED, (name) => taken(name, by, `another session reads ${name}'s mail on this host`));
+      const why = by === "lock" ? "another session reads nix-config's mail on this host: its reader lock is held by 812@hera" : "another session on this host runs a doorbell for nix-config (started by process 812)";
+      const { h, state } = nameless(RESERVED, (name) => taken(name, by, why));
       await h.controller.start("tui");
       const text = await h.controller.mailbox("nix-config +a");
-      expect(text).toBe("agent-mail: nix-config is in use: another session reads nix-config's mail on this host. Nothing was changed; give this session another name.");
+      expect(text).toBe(`agent-mail: nix-config is in use: ${why}. Nothing was changed; give this session another name.`);
       expect(state.bound).toBeNull();
       expect(h.stored).toEqual([]);
       expect(h.runs.some((args) => args[0] === "subscribe")).toBe(false);
@@ -1648,11 +1774,12 @@ describe("/mailbox NAME for a session whose title gives no name", () => {
   });
 
   test("a name once read on another host is bound, with a note", async () => {
-    const { h, state } = nameless(RESERVED, (name) => taken(name, "host", `another reader of ${name} may be active on clio`));
+    const why = "another reader of roamer may be active on clio: it published its subscriptions there at 20261230T075018.803775Z";
+    const { h, state } = nameless(RESERVED, (name) => taken(name, "host", why));
     await h.controller.start("tui");
     const text = await h.controller.mailbox("roamer");
     expect(state.bound).toBe("roamer");
-    expect(text).toContain("agent-mail: note: another reader of roamer may be active on clio. If a session there still reads roamer, give this one another name.");
+    expect(text).toContain(`agent-mail: note: ${why}. If a session there still reads roamer, give this one another name.`);
   });
 
   test("a title that gives a valid name still decides: NAME must equal it, and nothing is bound", async () => {

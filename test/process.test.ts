@@ -1,9 +1,10 @@
 import { afterAll, describe, expect, test } from "bun:test";
+import { spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { handoverAgentMail, RUN_MAX_STDERR, runAgentMail, sessionEnvironment, startDoorbell } from "../src/process.ts";
+import { handoverAgentMail, RUN_MAX_STDERR, runAgentMail, sessionEnvironment, startDoorbell, startedBy } from "../src/process.ts";
 import { literal, nothingMatches, privateCopy } from "./processes.ts";
 
 describe("sessionEnvironment", () => {
@@ -123,6 +124,27 @@ describe("runAgentMail", () => {
     const result = await runAgentMail(join(import.meta.dir, "no-such-agent-mail"), ["pending"]);
     expect(result.spawnError).not.toBeNull();
     expect(result.code).toBeNull();
+  });
+});
+
+describe("startedBy", () => {
+  test("says whether a process descends from another, from process ids and parents alone", async () => {
+    const child = spawn("sleep", ["30"], { stdio: "ignore" });
+    try {
+      const pid = child.pid as number;
+      expect(await startedBy(process.pid, process.pid)).toBe(true);
+      expect(await startedBy(pid, process.pid)).toBe(true);
+      expect(await startedBy(pid, process.ppid)).toBe(true);
+      expect(await startedBy(process.pid, pid)).toBe(false);
+      expect(await startedBy(process.ppid, process.pid)).toBe(false);
+    } finally {
+      child.kill("SIGKILL");
+    }
+  });
+
+  test("answers null, never a guess, for a process that is not there and when ps cannot run", async () => {
+    expect(await startedBy(2_000_000_000, process.pid)).toBeNull();
+    expect(await startedBy(process.pid, process.pid, join(import.meta.dir, "no-such-ps"))).toBeNull();
   });
 });
 
@@ -256,7 +278,7 @@ describe("handoverAgentMail", () => {
   test("a refusal, a first line that is not the contract's, and a status without output are failures", async () => {
     const refusal = JSON.stringify({ v: 1, agent_mail: "2.6.0", name: "pi", error: "not_reader", problem: "another reader holds it" });
     const refused = await handoverAgentMail(FAKE, ["read"], { env: env("json", { FAKE_JSON: refusal }) });
-    expect(refused).toMatchObject({ kind: "failed", reason: "not reader: another reader holds it" });
+    expect(refused).toMatchObject({ kind: "failed", reason: "not reader: another process holds the name's reader lock, or its turn" });
     const odd = await handoverAgentMail(FAKE, ["read"], { env: env("json", { FAKE_JSON: "agent-mail: no mail for pi" }) });
     expect(odd).toMatchObject({ kind: "failed", reason: "agent-mail's answer was not understood (the status is not JSON)" });
     const usage = await handoverAgentMail(FAKE, ["read"], { env: env("exit2") });

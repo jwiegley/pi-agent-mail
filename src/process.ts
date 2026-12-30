@@ -3,7 +3,7 @@
 // stdout lines it hands on whole; and a handover read, which prints a delivery
 // and commits it only once the extension says it took it. None uses a shell.
 
-import { type ChildProcess, spawn } from "node:child_process";
+import { type ChildProcess, execFile, spawn } from "node:child_process";
 
 import { type HandoverHead, parseHandoverHead } from "./contract.ts";
 
@@ -169,6 +169,36 @@ export function runAgentMail(bin: string, args: readonly string[], opts: RunOpti
       if (child.pid === undefined) finish(null, null);
     });
     child.on("close", (code, signal) => finish(code, signal));
+  });
+}
+
+/**
+ * Whether the process PID is ANCESTOR or was started by it, through any number of parents: true,
+ * false, or null when the process table cannot be read (no ps, or PID has gone). It asks ps for
+ * process ids and parents alone, never a command line. Never rejects.
+ */
+export function startedBy(pid: number, ancestor: number, ps = "ps"): Promise<boolean | null> {
+  return new Promise((resolve) => {
+    try {
+      execFile(ps, ["-A", "-o", "pid=,ppid="], { timeout: 3_000, maxBuffer: 4 * 1024 * 1024, env: { PATH: process.env.PATH ?? "/usr/bin:/bin" } }, (error, stdout) => {
+        if (error) return resolve(null);
+        const parent = new Map<number, number>();
+        for (const line of String(stdout).split("\n")) {
+          const match = /^\s*([0-9]{1,10})\s+([0-9]{1,10})\s*$/.exec(line);
+          if (match) parent.set(Number(match[1]), Number(match[2]));
+        }
+        if (!parent.has(pid)) return resolve(null);
+        for (let at = pid, steps = 0; steps < 64; steps++) {
+          if (at === ancestor) return resolve(true);
+          const up = parent.get(at);
+          if (up === undefined || up === at || up <= 0) return resolve(false);
+          at = up;
+        }
+        resolve(false);
+      });
+    } catch {
+      resolve(null);
+    }
   });
 }
 

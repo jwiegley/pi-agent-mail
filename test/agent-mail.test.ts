@@ -152,7 +152,13 @@ describe.skipIf(!NATIVE)("agent-mail 2.6 as the extension's reader, for real", (
     expect(foreign.status).toBe(4);
     expect(foreign.stderr).toContain("holds its lock");
     const asked = spawnSync(PROGRAM as string, ["taken", "reader", "--parent", "1"], { env: env(), encoding: "utf8" });
-    expect(parseTaken(asked.stdout)).toMatchObject({ kind: "taken", by: "lock" });
+    // agent-mail's own words for it are in the form the extension shows as they are: the holder is the doorbell this test started.
+    expect(parseTaken(asked.stdout)).toEqual({
+      kind: "taken",
+      name: "reader",
+      by: "lock",
+      why: expect.stringMatching(new RegExp(`^another session reads reader's mail on this host: its reader lock is held by [0-9]+@[a-z0-9.-]+ session ${process.pid}$`)),
+    });
     const own = spawnSync(PROGRAM as string, ["taken", "reader", "--parent", String(process.pid)], { env: env(), encoding: "utf8" });
     expect(parseTaken(own.stdout)).toEqual({ kind: "free", name: "reader" });
 
@@ -258,6 +264,19 @@ describe.skipIf(!NATIVE)("agent-mail 2.6 as the extension's reader, for real", (
     writeFileSync(config, `{"dir": "${SECRET}`);
     const broken = await run(["subscribe", "joiner", "wired", ...mine], { AGENT_MAIL_CONFIG: config });
     expect(parseRefusal(broken.stderr, "joiner", "wired")).toEqual({ kind: "settings" });
+
+    // The JSON answers that /mail and the status light are made from quote the value too, and it stays out of them as well.
+    writeFileSync(config, JSON.stringify({ max_bytes: SECRET }));
+    for (const args of [["pending", "joiner", "--format", "json"], ["taken", "joiner"]]) {
+      const answer = await run(args, { AGENT_MAIL_CONFIG: config });
+      expect(answer.stdout).toContain(SECRET);
+      const parsed = args[0] === "pending" ? parseStatus(answer.stdout) : parseTaken(answer.stdout);
+      expect(parsed).toMatchObject({ kind: "error", error: "bad_setting", problem: "agent-mail refuses one of its settings (agent-mail's own words are not shown here; `agent-mail doctor` in a shell says them)" });
+      expect(JSON.stringify(parsed)).not.toContain(SECRET);
+    }
+    // A reserved name and a session without a name are refused in words that hold names alone, and those are shown.
+    const unnamed = await run(["pending", "--format", "json"]);
+    expect(parseStatus(unnamed.stdout)).toMatchObject({ kind: "error", error: "no_identity", problem: "no source names this session" });
 
     // A reader of another session holds the name's lock: the lock's line names its process and host.
     let exited = false;

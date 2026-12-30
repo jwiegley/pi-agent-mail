@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { isMailName, parseHandoverHead, parseRefusal, parseRingLine, parseStatus, parseTaken, versionAtLeast } from "../src/contract.ts";
+import { isMailName, parseHandoverHead, parseRefusal, parseRingLine, parseStatus, parseTaken, safeProblem, versionAtLeast } from "../src/contract.ts";
 
 const SUCCESS = {
   v: 1,
@@ -95,13 +95,34 @@ describe("parseStatus", () => {
     expect(result).toEqual({ kind: "error", error: "mailbox_missing", problem: FAILURE.problem, name: "pi" });
   });
 
-  test("cleans a failure's problem text", () => {
-    const result = parseStatus(line({ ...FAILURE, problem: `bad\u001b[31m\nthing${"x".repeat(400)}` }));
-    expect(result.kind).toBe("error");
-    if (result.kind !== "error") return;
-    expect(/[\u0000-\u001f\u007f-\u009f]/.test(result.problem)).toBe(false);
-    expect(result.problem.length).toBeLessThanOrEqual(300);
-    expect(result.problem.startsWith("bad")).toBe(true);
+  test("a failure's problem text is shown only in a form agent-mail is known to write with nothing but names in it", () => {
+    const problem = (error: string, text: string) => {
+      const result = parseStatus(line({ ...FAILURE, error, problem: text }));
+      return result.kind === "error" ? result.problem : result.kind;
+    };
+    for (const shown of [
+      "no source names this session",
+      "AGENTDECK_TITLE gives a name that binds nothing: the mailbox name 'agent-mail' is reserved",
+      "AGENTDECK_IDENTITY_FILE has no '- title:' line",
+      "AGENTDECK_IDENTITY_FILE cannot be read (Permission denied)",
+    ]) {
+      expect(problem("no_identity", shown)).toBe(shown);
+    }
+    expect(problem("internal_error", "KeyError; see the agent-mail log")).toBe("KeyError; see the agent-mail log");
+    // Anything else is worded from its code, and nothing of the text is kept: not a value, not a path, not an escape.
+    const SECRET = "hunter2-sk-ant-0123456789abcdefghij";
+    const unseen: Array<[string, string, string]> = [
+      ["bad_setting", `max_bytes in /h/config.json is '${SECRET}'; it must be a whole number from 1000 to 24000`, "agent-mail refuses one of its settings (agent-mail's own words are not shown here; `agent-mail doctor` in a shell says them)"],
+      ["bad_config", `cannot read /h/config.json: Expecting value: ${SECRET}`, "agent-mail cannot use its config file (agent-mail's own words are not shown here; `agent-mail doctor` in a shell says them)"],
+      ["mailbox_missing", `mailbox /h/${SECRET} does not exist`, "the mailbox directory does not exist"],
+      ["no_identity", `AGENTDECK_IDENTITY_FILE is not under /h/${SECRET} or /h/x`, "no usable name was found for this session (agent-mail's own words are not shown here)"],
+      ["no_identity", `no source names this session ${SECRET}`, "no usable name was found for this session (agent-mail's own words are not shown here)"],
+      ["a_new_code", `bad\u001b[31m\nthing ${SECRET}${"x".repeat(400)}`, "a refusal of a kind this extension does not know (agent-mail's own words are not shown here)"],
+    ];
+    for (const [error, text, shown] of unseen) {
+      expect(problem(error, text)).toBe(shown);
+      expect(safeProblem(error, text)).toBe(shown);
+    }
   });
 
   const invalid: Array<[string, string]> = [
@@ -185,7 +206,9 @@ describe("parseHandoverHead", () => {
 
   test("a refusal is an error with its problem", () => {
     const refusal = JSON.stringify({ v: 1, agent_mail: "2.6.0", name: "pi", error: "not_reader", problem: "another reader holds it" });
-    expect(parseHandoverHead(refusal)).toEqual({ kind: "error", error: "not_reader", problem: "another reader holds it" });
+    expect(parseHandoverHead(refusal)).toEqual({ kind: "error", error: "not_reader", problem: "another process holds the name's reader lock, or its turn" });
+    const own = "another reader of pi holds its lock (812@hera session 4242); if that is your MCP server, use its receive and subscribe tools, and run agent-mail watch pi --doorbell to be woken";
+    expect(parseHandoverHead(JSON.stringify({ v: 1, agent_mail: "2.6.0", name: "pi", error: "not_reader", problem: own }))).toEqual({ kind: "error", error: "not_reader", problem: own });
   });
 
   test("anything else is refused whole", () => {
@@ -208,8 +231,22 @@ describe("parseTaken", () => {
 
   test("a free name, and a name in use with what uses it", () => {
     expect(parseTaken(answer())).toEqual({ kind: "free", name: "mail-dev" });
+    const said = {
+      lock: "another session reads mail-dev's mail on this host: its reader lock is held by 812@hera session 4242",
+      doorbell: "another session on this host runs a doorbell for mail-dev (started by process 812)",
+      host: "another reader of mail-dev may be active on clio: it published its subscriptions there at 20261230T075018.803775Z",
+    };
+    const otherwise = {
+      lock: "another session reads mail-dev's mail on this host: it holds the reader lock",
+      doorbell: "another session on this host runs a doorbell for mail-dev",
+      host: "another reader of mail-dev may be active on another host, which published mail-dev's member record",
+    };
     for (const by of ["lock", "doorbell", "host"] as const) {
-      expect(parseTaken(answer({ by, taken: "another session \u001b[31mreads it" }))).toEqual({ kind: "taken", name: "mail-dev", by, why: "another session reads it" });
+      expect(parseTaken(answer({ by, taken: said[by] }))).toEqual({ kind: "taken", name: "mail-dev", by, why: said[by] });
+      // Words in any other form, a peer's host that is no host name among them, are not repeated.
+      for (const odd of ["another session \u001b[31mreads it", `${said[by]} and more`, said[by].replace("clio", "cl io; secret-text").replace("812", "8 secret-text")]) {
+        if (odd !== said[by]) expect(parseTaken(answer({ by, taken: odd }))).toEqual({ kind: "taken", name: "mail-dev", by, why: otherwise[by] });
+      }
     }
   });
 

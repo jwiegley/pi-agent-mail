@@ -2,7 +2,10 @@
 // `agent-mail pending --format json` (contract v1, agent-mail 2.3.0 and
 // later) and the doorbell's fixed ring line. Anything that does not match
 // is refused whole, so nothing a peer wrote can reach the status light, a
-// notice, or the model through these values.
+// notice, or the model through these values. The words of a refusal are
+// shown only in the forms agent-mail is known to write with nothing but names
+// in them (safeProblem, parseRefusal): its other refusals can repeat a
+// settings value or a path, and are worded here from their kind instead.
 
 export const MAX_STATUS_BYTES = 65_536;
 export const MAX_CHANNELS = 256;
@@ -92,6 +95,66 @@ export function cleanText(text: string, max: number): string {
     .replace(/\s+/g, " ")
     .trim();
   return plain.length <= max ? plain : `${plain.slice(0, max - 1)}…`;
+}
+
+const NAME_PART = "[a-z0-9](?:[a-z0-9.]|-(?!-)){0,63}";
+const SOURCE_PART = "(?:--name|AGENT_MAIL_NAME|AGENTDECK_TITLE|AGENTDECK_IDENTITY_FILE|AGENTDECK_INSTANCE_ID)";
+const HOLDER_PART = "[0-9]{1,10}@[a-z0-9][a-z0-9.-]{0,62}(?: session [0-9]{1,10})?";
+// The refusals agent-mail writes whose every variable part is a name, a source of a name or an
+// exception's class: these, and no others, are shown in agent-mail's own words.
+const SAFE_PROBLEMS = [
+  /^no source names this session$/,
+  new RegExp(`^(?:${SOURCE_PART} gives a name that binds nothing: )?the (?:mailbox|channel|sender) name '${NAME_PART}' is reserved$`),
+  /^AGENTDECK_IDENTITY_FILE (?:has no '- title:' line|is not a regular file of ours|cannot be read \([A-Za-z][A-Za-z ,'-]{0,80}\))$/,
+  /^agent-mail has no session name: set AGENT_MAIL_NAME or start the server with --name; agent-deck sessions get one automatically$/,
+  new RegExp(`^another reader of ${NAME_PART} holds its lock \\(${HOLDER_PART}\\); if that is your MCP server, use its receive and subscribe tools, and run agent-mail watch ${NAME_PART} --doorbell to be woken$`),
+  new RegExp(`^another agent-mail process of this session is reading ${NAME_PART}'s mail; try again shortly$`),
+  /^[A-Za-z_][A-Za-z0-9_.]{0,80}; see the agent-mail log$/,
+];
+const NOT_SHOWN = "agent-mail's own words are not shown here";
+const DOCTOR_SAYS = `${NOT_SHOWN}; \`agent-mail doctor\` in a shell says them`;
+const PROBLEM_KINDS: Record<string, string> = {
+  no_identity: `no usable name was found for this session (${NOT_SHOWN})`,
+  invalid_name: "agent-mail does not accept that name (lower-case letters, digits, dots and single hyphens, at most 64 characters)",
+  reserved_name: "that name is reserved",
+  bad_config: `agent-mail cannot use its config file (${DOCTOR_SAYS})`,
+  bad_setting: `agent-mail refuses one of its settings (${DOCTOR_SAYS})`,
+  mailbox_missing: "the mailbox directory does not exist",
+  mailbox_unreadable: `the mailbox directory cannot be read (${DOCTOR_SAYS})`,
+  mailbox_unwritable: `the mailbox directory cannot be written (${DOCTOR_SAYS})`,
+  not_mailbox: "the directory agent-mail was given is not a mailbox",
+  unsafe_mailbox: `agent-mail refuses the mailbox, since a directory inside it is a symlink or not a directory (${DOCTOR_SAYS})`,
+  unsafe_runtime_dir: "agent-mail cannot use its runtime directory",
+  not_reader: "another process holds the name's reader lock, or its turn",
+  output_failed: "agent-mail could not print its answer",
+  internal_error: "an internal error of agent-mail",
+};
+
+/**
+ * The problem text of a refusal, as far as it may be shown. agent-mail words a refusal for a
+ * person at a shell, and its text can repeat a settings value or a path. So the text is shown
+ * only when the whole of it is one of the forms in SAFE_PROBLEMS; for any other, the kind of
+ * refusal is worded here from its code, and nothing of the text is kept.
+ */
+export function safeProblem(code: string, text: string): string {
+  const plain = cleanText(text, MAX_PROBLEM);
+  if (SAFE_PROBLEMS.some((form) => form.test(plain))) return plain;
+  return PROBLEM_KINDS[code] ?? `a refusal of a kind this extension does not know (${NOT_SHOWN})`;
+}
+
+/** What `agent-mail taken` says uses NAME, shown in its own words only in the forms it is known to write (see safeProblem). */
+function safeTaken(by: "lock" | "doorbell" | "host", name: string, text: string): string {
+  const plain = cleanText(text, MAX_PROBLEM);
+  const n = name.replace(/[.]/g, "\\.");
+  const [form, otherwise] = {
+    lock: [`^another session reads ${n}'s mail on this host: its reader lock is held by ${HOLDER_PART}$`, `another session reads ${name}'s mail on this host: it holds the reader lock`],
+    doorbell: [`^another session on this host runs a doorbell for ${n} \\(started by process [0-9]{1,10}\\)$`, `another session on this host runs a doorbell for ${name}`],
+    host: [
+      `^another reader of ${n} may be active on [A-Za-z0-9][A-Za-z0-9._-]{0,63}: it published its subscriptions there at [0-9]{8}T[0-9]{6}(?:\\.[0-9]{6})?Z$`,
+      `another reader of ${name} may be active on another host, which published ${name}'s member record`,
+    ],
+  }[by] as [string, string];
+  return new RegExp(form).test(plain) ? plain : otherwise;
 }
 
 class Refused extends Error {}
@@ -194,7 +257,7 @@ export function parseStatus(text: string): StatusResult {
       if (typeof value.error !== "string" || !ERROR_CODE_RE.test(value.error)) refuse("error is not an error code");
       if (typeof value.problem !== "string") refuse("problem is not text");
       const name = value.name === null ? null : mailName(value.name, "name");
-      return { kind: "error", error: value.error, problem: cleanText(value.problem, MAX_PROBLEM), name };
+      return { kind: "error", error: value.error, problem: safeProblem(value.error, value.problem), name };
     }
     for (const key of SUCCESS_KEYS) {
       if (!(key in value)) refuse(`${key} is missing`);
@@ -248,7 +311,7 @@ export function parseHandoverHead(line: string): HandoverHeadResult {
     if ("error" in value) {
       if (typeof value.error !== "string" || !ERROR_CODE_RE.test(value.error)) refuse("error is not an error code");
       if (typeof value.problem !== "string") refuse("problem is not text");
-      return { kind: "error", error: value.error, problem: cleanText(value.problem, MAX_PROBLEM) };
+      return { kind: "error", error: value.error, problem: safeProblem(value.error, value.problem) };
     }
     return {
       kind: "ok",
@@ -280,13 +343,14 @@ export function parseTaken(text: string): TakenResult {
     if ("error" in value) {
       if (typeof value.error !== "string" || !ERROR_CODE_RE.test(value.error)) refuse("error is not an error code");
       if (typeof value.problem !== "string") refuse("problem is not text");
-      return { kind: "error", error: value.error, problem: cleanText(value.problem, MAX_PROBLEM) };
+      return { kind: "error", error: value.error, problem: safeProblem(value.error, value.problem) };
     }
     const name = mailName(value.name, "name");
     if (value.taken === null && value.by === null) return { kind: "free", name };
     if (typeof value.taken !== "string") refuse("taken is neither null nor text");
     if (value.by !== "lock" && value.by !== "doorbell" && value.by !== "host") refuse("by is not lock, doorbell or host");
-    return { kind: "taken", name, by: value.by as "lock" | "doorbell" | "host", why: cleanText(value.taken as string, MAX_PROBLEM) };
+    const by = value.by as "lock" | "doorbell" | "host";
+    return { kind: "taken", name, by, why: safeTaken(by, name, value.taken as string) };
   } catch (error) {
     if (error instanceof Refused) return { kind: "invalid", reason: error.message };
     throw error;

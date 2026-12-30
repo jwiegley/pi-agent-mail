@@ -39,12 +39,15 @@ step it was (`subscribe +a failed`), why (`there is no channel +a`), what was do
 was not done, and what to do next. The reason is the extension's own wording of the kind of
 refusal it read from agent-mail's standard error: agent-mail's text can repeat a settings value or
 a path, so it is never shown, and a reason the extension does not recognize is said to be one,
-with `agent-mail doctor NAME` named as the place to read it. What was done and what was not is
+with `agent-mail doctor NAME` named as the place to read it. The same holds for the refusals in
+agent-mail's JSON answers, which `/mail` and the notices repeat: their words are shown only in the
+forms that hold nothing but names, and otherwise the kind of refusal is worded from its code. What was done and what was not is
 read back from the mailbox after the failure, never taken from the exit status, because
 agent-mail saves a change before it answers: a step that failed but is in effect is listed as
 `in effect all the same`, and when agent-mail does not answer afterwards the notice says `not
-checked` and claims nothing. A held reader lock names its holder's process, so that John can tell
-the session's own server from a second reader. Running the same line again is always safe: what
+checked` and claims nothing. A held reader lock names its holder's process, and the notice calls
+it this session's own server or another reader only when the process table says which: the holder
+descends from this Pi process, or it does not. When that cannot be told, the notice says so. Running the same line again is always safe: what
 is already wired stays as it is. The commonest
 refusal is a channel that does not exist: a channel is made once, by hand, with
 `agent-mail channel create NAME --purpose "TEXT"`, and `agent-mail channels` lists those that
