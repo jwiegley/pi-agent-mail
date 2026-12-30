@@ -452,6 +452,8 @@ export class Controller {
   private status: MailStatus | null = null;
   private ring: Ring | null = null;
   private stale = false;
+  /** Set while a /mailbox line is handled, once it is past the session's name and about its topics. */
+  private wiringReached = false;
   private lastFailure: string | null = null;
   private bell: DoorbellHandle | null = null;
   private bellGen = 0;
@@ -1248,18 +1250,20 @@ export class Controller {
    * with agent-mail 2.5 or later, where asking whether a channel exists writes nothing. Only
    * this command creates a channel, and only so: no mail and no turn of the agent reaches it.
    */
-  async mailbox(args: string, ask: Asker | null = null): Promise<string> {
+  async mailbox(args: string, ask: Asker | null = null, byHandHint = true): Promise<string> {
     const text = await this.mailboxLine(args, ask);
     try {
       // Where no channel can be created (no dialog, or an agent-mail before 2.5), a line that did
-      // not join may have failed for a channel that does not exist, at that topic or before the
-      // line reached it. So its notice always says how a channel is made by hand.
+      // not join may have failed for a channel that does not exist, at that topic, before the
+      // line reached it, or before the session could be wired at all. So its notice always says
+      // how a channel is made by hand (unless the caller says it itself: BYHANDHINT false).
       const line = parseJoinLine(args);
       const status = this.status;
-      if (this.stopped || line === null || line.specs.length === 0 || status === null || this.mode !== "full") return text;
-      const old = !versionAtLeast(status.agentMail, 2, 5);
+      // A notice about the session's name (not bound, in use, another name) is not about channels.
+      if (!byHandHint || this.stopped || line === null || line.specs.length === 0 || !this.wiringReached) return text;
+      const old = status !== null && !versionAtLeast(status.agentMail, 2, 5);
       if (ask !== null && !old) return text;
-      if (/^agent-mail: \S+ joined: /m.test(text) || /[Nn]othing was changed/.test(text) || text.includes("agent-mail channel create")) return text;
+      if (/^agent-mail: \S+ joined: /m.test(text) || text.includes("agent-mail channel create")) return text;
       const why = ask === null ? "this Pi has no dialog to ask in" : "that needs agent-mail 2.5.0 or later";
       return `${text}\n${noCreationHint(this.name ?? line.name ?? "SESSION", line.specs.map((spec) => spec.channel), why)}`;
     } catch (error) {
@@ -1270,6 +1274,7 @@ export class Controller {
 
   /** The line itself (see mailbox). */
   private async mailboxLine(args: string, ask: Asker | null): Promise<string> {
+    this.wiringReached = false;
     // What agent-mail has accepted so far and the step in hand, for the notice of a failure that nothing foresaw.
     const accepted: JoinStep[] = [];
     let current: JoinStep | null = null;
@@ -1293,6 +1298,8 @@ export class Controller {
         note = refusal;
       }
       if (this.mode !== "full" || this.name === null || this.status === null) {
+        // The session's name is not in question here: the line itself could not be wired.
+        this.wiringReached = true;
         const why = this.mode === "legacy" ? "/mailbox needs agent-mail 2.3 or later" : "/mailbox cannot wire this session now";
         return `agent-mail: ${why}; nothing was changed\n${this.details()}`;
       }
@@ -1302,6 +1309,7 @@ export class Controller {
         return `agent-mail: this session's mailbox name is ${name}, not ${cleanText(line.name, 64)}: ${source}. Nothing was changed.`;
       }
       if (line.specs.length === 0) return [...note, this.details(), MAILBOX_USAGE].join("\n");
+      this.wiringReached = true;
       const status = this.status;
       const keep = new Set([status.defaultChannel, ...line.specs.map((spec) => spec.channel)]);
       // With agent-mail 2.6 this Pi's own runs pass the reader lock that its doorbell or MCP server holds.
@@ -1339,7 +1347,7 @@ export class Controller {
       // pins a channel publishes it in the session's member record as a subscription, so with an
       // older agent-mail nothing is asked and nothing is created: the line is wired as it always was.
       if (ask !== null && versionAtLeast(status.agentMail, 2, 5)) {
-        const made = await this.createMissing(name, status, all.map((spec) => spec.channel), ask, note, plan(status, []).map(pendingLabel).join(", "));
+        const made = await this.createMissing(name, status, all.map((spec) => spec.channel), ask, note, plan(status, []).map(pendingLabel).join(", "), !this.stale);
         if (this.stopped) return "agent-mail: stopped";
         // A notice: something was not created, so no subscription was changed.
         if (typeof made === "string") return made;
@@ -1518,9 +1526,13 @@ export class Controller {
     // Exactly one line may name the mailbox: two of them, which a directory name with a line
     // break in it produces, say nothing certain.
     const named = lines.flatMap((line, index) => (line.startsWith("mailbox ") ? [index] : []));
-    if (named.length !== 1) return null;
+    if (named.length !== 1 || result.stderr.trim() !== "") return null;
     const at = named[0] as number;
     if (at >= lines.length - 1) return null;
+    // A directory name with a line break in it puts the line's ending on a later line, and
+    // leaves a shorter, wrong directory on this one: an ending anywhere else settles nothing.
+    const endings = [": ~/Mailbox, which needs no marker", ": marked with .agent-mail-mailbox-v2"];
+    if (lines.some((line, index) => index !== at && endings.some((ending) => line.endsWith(ending)))) return null;
     // As agent-mail names it, a relative directory among them: agent-mail resolves it from the
     // directory it runs in, which is this Pi's for every run of this extension.
     const dir = /^mailbox (.+): (?:~\/Mailbox, which needs no marker|marked with \.agent-mail-mailbox-v2)$/.exec(lines[at] as string)?.[1];
@@ -1542,9 +1554,14 @@ export class Controller {
     try {
       const result = await this.deps.run([...pin, "pending", name, "--format", "json", "--channel", channel]);
       if (result.spawnError || result.timedOut || result.truncated || result.aborted) return "unknown";
+      // agent-mail answers this question on standard output alone: anything on standard error
+      // (a warning, a traceback) means the run did not go as an answer's run goes.
+      if (result.stderr.trim() !== "") return "unknown";
       const parsed = parseStatus(result.stdout);
       if (parsed.kind === "ok") {
         if (result.code !== 0 || result.signal !== null || parsed.status.name !== name) return "unknown";
+        // Only an agent-mail of 2.5 or later is asked: an answer that names an older one is not this program's.
+        if (!versionAtLeast(parsed.status.agentMail, 2, 5)) return "unknown";
         const found = parsed.status.channels.find((one) => one.name === channel);
         return found === undefined ? "unknown" : found.missing ? "missing" : "there";
       }
@@ -1587,6 +1604,7 @@ export class Controller {
     ask: Asker,
     note: readonly string[],
     planned: string,
+    fresh: boolean,
   ): Promise<string | { created: string[]; dir: string | null }> {
     const plus = (list: readonly string[]): string => list.map((channel) => `+${channel}`).join(", ");
     const doctor = `\`agent-mail doctor ${name}\` in a shell says what is wrong with the mailbox and the settings in agent-mail's own words, and writes nothing`;
@@ -1610,9 +1628,11 @@ export class Controller {
       );
     // The channels whose existence is not known from the session's own subscriptions, asked
     // of the mailbox the session reads by its settings.
+    // STATUS says which channels exist only when it was read just now (FRESH): after a refresh
+    // that failed it is an old answer, and every topic of the line is asked about.
     const asked = channels.filter((channel) => {
       const known = status.channels.find((one) => one.name === channel);
-      return known === undefined || known.missing;
+      return !fresh || known === undefined || known.missing;
     });
     const candidates: string[] = [];
     let unsettled: string[] = [];

@@ -2126,6 +2126,11 @@ describe("/mailbox: the join line, wired by the extension", () => {
       () => ({ ...DOCTOR_TEXT("/m"), code: null, signal: "SIGKILL" }),
       () => ({ ...DOCTOR_TEXT("/m"), code: 2 }),
       () => ({ ...DOCTOR_TEXT("/m"), code: 4 }),
+      // A directory name with a line break in it, as both real versions report it: the first line alone names a shorter, wrong directory.
+      () => ok("agent-mail doctor: 0 finding(s)\nmailbox /h/secret-text: marked with .agent-mail-mailbox-v2\nsuffix: marked with .agent-mail-mailbox-v2\npaused: no\n"),
+      () => ok("agent-mail doctor: 0 finding(s)\nmailbox /h/secret-text: marked with .agent-mail-mailbox-v2\nsuffix: ~/Mailbox, which needs no marker\npaused: no\n"),
+      // Anything on standard error: the run did not go as a report's run goes.
+      () => ({ ...DOCTOR_TEXT("/m"), stderr: "Traceback (most recent call last):\nKeyError: 'secret-text'\n" }),
       // Nor is a line that is not exactly agent-mail's.
       () => ok("agent-mail doctor: 0 finding(s)\nmailbox /h/secret-text: something else\npaused: no\n"),
       () => ok("agent-mail doctor: 0 finding(s)\nmailbox /h/secret\u0000-text: marked with .agent-mail-mailbox-v2\npaused: no\n"),
@@ -2175,6 +2180,12 @@ describe("/mailbox: the join line, wired by the extension", () => {
       () => ({ ...json({ v: 1, agent_mail: "2.6.0", name: "pi", error: "bad_setting", problem: "--channels is ['there']; the channel name 'there' is reserved" }, 1), code: null, signal: "SIGKILL" }),
       () => json({ v: 1, agent_mail: "2.6.0", name: "pi", error: "bad_setting", problem: "--channels is ['there']; the channel name 'there' is reserved" }, 2),
       () => json({ v: 1, agent_mail: "2.6.0", name: "pi", error: "bad_setting", problem: "--channels is ['there']; the channel name 'there' is reserved" }, 0),
+      // A plain answer that calls the channel missing, with an internal error on standard error, or from an agent-mail that is not asked at all.
+      () => ({ ...json(status({ agent_mail: "2.6.0", channels: [{ name: "there", unread: 0, wake: false, write: false, pinned: true, missing: true }] })), stderr: "Traceback (most recent call last):\nKeyError: 'secret-text'\n" }),
+      () => ({ ...json(status({ agent_mail: "2.6.0", channels: [{ name: "there", unread: 0, wake: false, write: false, pinned: true, missing: true }] })), stderr: "agent-mail: warning: secret-text\n" }),
+      () => json(status({ agent_mail: "2.4.1", channels: [{ name: "there", unread: 0, wake: false, write: false, pinned: true, missing: true }] })),
+      () => json({ v: 1, agent_mail: "2.4.1", name: "pi", error: "bad_setting", problem: "--channels is ['there']; the channel name 'there' is reserved" }, 1),
+      () => ({ ...json({ v: 1, agent_mail: "2.6.0", name: "pi", error: "bad_setting", problem: "--channels is ['there']; the channel name 'there' is reserved" }, 1), stderr: "agent-mail: internal error\n" }),
       // A plain answer that calls the channel missing, from a run that was killed or failed.
       () => ({ ...json(status({ agent_mail: "2.6.0", channels: [{ name: "there", unread: 0, wake: false, write: false, pinned: true, missing: true }] })), code: null, signal: "SIGTERM" }),
       () => json(status({ agent_mail: "2.6.0", channels: [{ name: "there", unread: 0, wake: false, write: false, pinned: true, missing: true }] }), 3),
@@ -2501,6 +2512,42 @@ describe("/mailbox: the join line, wired by the extension", () => {
     await able.controller.start("tui");
     pending = able.controller.mailbox("pi +old", john().ask);
     expect(await pending).not.toContain("/mailbox creates no channel here");
+  });
+
+  test("after a refresh that failed, an old answer is not trusted for which channels exist: every topic is asked about, and nothing is dropped on the way", async () => {
+    // The session was subscribed to +old when the light was last read. Since then +old has gone from the mailbox,
+    // and the refresh at the start of the line times out, so that old reading is all there is.
+    let stale = false;
+    const w = world({ probe: (channel) => (stale && channel === "old" ? { ...ok(""), code: null, timedOut: true } : undefined) });
+    const script: Script = (args) => (stale && unpinned(args).join(" ") === "pending pi --format json" ? { ...ok(""), code: null, timedOut: true } : w.script(args));
+    const h = harness(script);
+    await h.controller.start("tui");
+    stale = true;
+    const j = john();
+    const lines = (await h.controller.mailbox("pi +old ++new", j.ask)).split("\n");
+    // +old is asked about though the old reading lists it, and its unclear answer stops the line before any dialog or step.
+    expect(h.runs.filter((args) => args.includes("--channel")).map((args) => args[args.indexOf("--channel") + 1])).toEqual(["fleet", "old", "new"]);
+    expect(j.dialogs).toEqual([]);
+    expect(lines[0]).toBe("agent-mail: whether +old exists could not be established: agent-mail gave no usable answer when it was asked. You were asked nothing.");
+    expect(wiring(h)).toEqual([]);
+    expect(creations(h)).toEqual([]);
+    // With a fresh reading the subscribed channels are not asked about again.
+    const fresh = harness(world().script);
+    await fresh.controller.start("tui");
+    await fresh.controller.mailbox("pi +old ++new", john(false).ask);
+    expect(fresh.runs.filter((args) => args.includes("--channel")).map((args) => args[args.indexOf("--channel") + 1])).toEqual(["new", "new"]);
+  });
+
+  test("a Pi with notices and no dialog, whose agent-mail refuses its settings, is still told how a channel is made by hand", async () => {
+    const refusal = json({ v: 1, agent_mail: "2.6.0", name: "pi", error: "bad_config", problem: "cannot read /h/secret-text" }, 1);
+    const h = harness(() => refusal);
+    await h.controller.start("tui");
+    const lines = (await h.controller.mailbox("pi ++new !+other")).split("\n");
+    expect(lines[0]).toBe("agent-mail: /mailbox cannot wire this session now; nothing was changed");
+    expect(lines.at(-1)).toBe(NO_CREATION(["new", "other"]));
+    expect(lines.join("\n")).not.toContain("secret-text");
+    // Where the caller says it itself (a Pi without any UI), it is not said twice.
+    expect(await h.controller.mailbox("pi ++new", null, false)).not.toContain("/mailbox creates no channel here");
   });
 
   test("mail that already waits wakes the agent once the topics are wired", async () => {

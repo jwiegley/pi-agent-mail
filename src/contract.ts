@@ -552,6 +552,8 @@ export function parseRefusal(stderr: string, name: string, channel: string): Ref
 export function refusesChannelName(text: string, name: string, channel: string): boolean {
   try {
     const value = decode(text);
+    // Only an agent-mail of 2.5 or later is asked at all: an answer that names an older one is not this program's.
+    if (!versionAtLeast(value.agent_mail as string, 2, 5)) return false;
     return value.error === "bad_setting" && value.name === name && value.problem === `--channels is ['${channel}']; the channel name '${channel}' is reserved`;
   } catch (error) {
     if (error instanceof Refused) return false;

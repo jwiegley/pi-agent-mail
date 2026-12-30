@@ -353,7 +353,8 @@ export function createAgentMailExtension(options: AgentMailOptions = {}): (pi: E
       handler: async (args, ctx) => {
         let text: string;
         if (options.disabled) text = "agent-mail: off (PI_AGENT_MAIL=off)";
-        else if (controller) text = await controller.mailbox(args, asker(ctx));
+        // Without UI the by-hand instruction is this handler's own, below.
+        else if (controller) text = await controller.mailbox(args, asker(ctx), ctx.hasUI === true);
         else text = "agent-mail: not started";
         if (ctx.hasUI) {
           ctx.ui.notify(text, "info");

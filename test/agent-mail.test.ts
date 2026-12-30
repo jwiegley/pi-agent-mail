@@ -778,11 +778,33 @@ describe.skipIf(!ASKS)("/mailbox creates a channel, for real", () => {
       return path;
     };
     const real = `'${PROGRAM}' "$@"`;
+    // The real program with one function of its own made to raise, so that it answers with its own internal_error.
+    const python = readFileSync(PROGRAM as string, "utf8").split("\n")[0]?.replace(/^#!/, "").replace(/ -I$/, "") as string;
+    const raising = join(root, "tmp", "raising.py");
+    writeFileSync(
+      raising,
+      [
+        "import sys, importlib.machinery, importlib.util",
+        'loader = importlib.machinery.SourceFileLoader("agent_mail_real", sys.argv[1])',
+        'spec = importlib.util.spec_from_loader("agent_mail_real", loader)',
+        "mod = importlib.util.module_from_spec(spec)",
+        'sys.modules["agent_mail_real"] = mod',
+        "loader.exec_module(mod)",
+        "def boom(*a, **k):",
+        '    raise KeyError("planted-secret-text")',
+        "mod.pending_status = boom",
+        "sys.exit(mod.main(sys.argv[2:]))",
+        "",
+      ].join("\n"),
+    );
     // Each fault with the topic asked about, and what the real program then answers: [status, signal, a word of its standard output].
     const cases: Array<[string, string, string, [number | null, string | null, string] | null]> = [
       ["setting", `AGENT_MAIL_MAX_BYTES=not-a-number exec ${real}`, "exists-already", [1, null, '"error": "bad_setting"']],
       ["missing", `AGENT_MAIL_DIR='${join(root, "no-such-mailbox")}' exec ${real}`, "exists-already", [1, null, '"error": "mailbox_missing"']],
       ["usage", `exec ${real} --no-such-option`, "exists-already", [2, null, ""]],
+      // agent-mail's own internal error, and a plain answer beside a traceback on standard error.
+      ["internal", `exec '${python}' -I '${raising}' '${PROGRAM}' "$@"`, "exists-already", [1, null, '"error": "internal_error"']],
+      ["stderr", `echo 'Traceback (most recent call last):' >&2; echo 'KeyError: planted-secret-text' >&2; exec ${real}`, "never-made-either", [0, null, '"missing": true']],
       // agent-mail's own refusal of a reserved name, from a run that was killed, or that ended with another status than a refusal's.
       ["killed", `${real}; kill -9 $$`, "all", [null, "SIGKILL", "the channel name 'all' is reserved"]],
       ["status2", `${real}; exit 2`, "all", [2, null, "the channel name 'all' is reserved"]],
@@ -805,6 +827,7 @@ describe.skipIf(!ASKS)("/mailbox creates a channel, for real", () => {
         "wired: nothing. No channel was created, and no subscription was changed.",
       ]);
       expect([label, state()]).toEqual([label, before]);
+      expect(said.lines.join("\n")).not.toContain("planted-secret-text");
     }
     // The same two lines with the real program itself: the channel that exists is wired with no question, and nothing was wrong with it.
     const plain = await joinAs("maker", reader, `maker ${before.subscribed.filter((entry) => entry !== "+fleet").join(" ")} +exists-already`, []);
@@ -812,6 +835,65 @@ describe.skipIf(!ASKS)("/mailbox creates a channel, for real", () => {
     expect(plain.lines[0]).toContain("agent-mail: maker joined: ");
     expect(state().subscribed).toContain("+exists-already");
   }, 180_000);
+
+  test("a creation that the real program refuses because the mailbox cannot be written: reported as a failed step, and nothing is wired", async () => {
+    const mailbox = join(root, "read-only-mailbox");
+    const locked: NodeJS.ProcessEnv = { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: join(root, "home"), TMPDIR: join(root, "tmp"), AGENT_MAIL_DIR: mailbox, AGENT_MAIL_NAME: "locked-out" };
+    const run = (args: string[]) => execFileSync(PROGRAM as string, args, { env: locked, encoding: "utf8" });
+    run(["init"]);
+    run(["channel", "create", "fleet", "--purpose", "the default channel"]);
+    run(["channel", "create", "kept", "--purpose", "a subscription that must stay"]);
+    run(["subscribe", "locked-out", "kept", "--wake"]);
+    const subscribed = () => {
+      const status = parseStatus(run(["pending", "locked-out", "--format", "json"]));
+      return status.kind === "ok" ? status.status.channels.map((c) => c.name) : [status.kind];
+    };
+    chmodSync(mailbox, 0o555);
+    try {
+      // The premise: the real program refuses the creation, in words that name the directory.
+      const refused = await runAgentMail(PROGRAM as string, ["channel", "create", "wanted", "--purpose=p"], { env: locked });
+      expect(refused.code).toBe(1);
+      expect(refused.stderr).toContain(`mailbox ${mailbox} cannot be written`);
+      const said = await joinAs("locked-out", locked, "locked-out ++wanted", [true, "a purpose"]);
+      expect(said.dialogs.length).toBe(2);
+      expect(said.lines.slice(0, 5)).toEqual([
+        "agent-mail: channel create +wanted failed; the wiring stopped there.",
+        "why: agent-mail exited 1: the mailbox directory cannot be written",
+        "the mailbox does not show +wanted: it was not created.",
+        "wired: nothing. No subscription was changed.",
+        "not wired: drop +kept, +fleet, ++wanted",
+      ]);
+      expect(said.lines.join("\n")).not.toContain(root);
+      expect(subscribed()).toEqual(["kept"]);
+    } finally {
+      chmodSync(mailbox, 0o700);
+    }
+    expect(readdirSync(mailbox).filter((entry) => entry.startsWith("+")).sort()).toEqual(["+fleet", "+kept"]);
+  }, 60_000);
+
+  test("a mailbox directory with a line break in its name, which the real doctor reports on two lines: nothing is created, in it or in the directory its first line names", async () => {
+    // The first line of the report, read alone, names the shorter directory, which is a mailbox too.
+    const short = join(root, "short");
+    const long = `${short}: marked with .agent-mail-mailbox-v2\nsuffix`;
+    const config = join(root, "tmp", "newline.json");
+    writeFileSync(config, JSON.stringify({ dir: long }));
+    const odd: NodeJS.ProcessEnv = { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: join(root, "home"), TMPDIR: join(root, "tmp"), AGENT_MAIL_CONFIG: config, AGENT_MAIL_NAME: "odd" };
+    const run = (args: string[]) => execFileSync(PROGRAM as string, args, { env: odd, encoding: "utf8" });
+    for (const dir of [short, long]) {
+      run(["--dir", dir, "init"]);
+      run(["--dir", dir, "channel", "create", "fleet", "--purpose", "the default channel"]);
+    }
+    run(["subscribe", "odd", "fleet"]);
+    // The premise: the report's mailbox line is the shorter directory's, word for word.
+    expect(run(["doctor", "odd"]).split("\n").slice(1, 3)).toEqual([`mailbox ${short}: marked with .agent-mail-mailbox-v2`, "suffix: marked with .agent-mail-mailbox-v2"]);
+    const said = await joinAs("odd", odd, "odd ++wanted", []);
+    expect(said.dialogs).toEqual([]);
+    expect(said.lines.slice(0, 2)).toEqual([
+      "agent-mail: +wanted does not exist, and /mailbox did not offer to create it: the mailbox directory this session reads could not be established, and a creation must name it to agent-mail. You were asked nothing.",
+      "wired: nothing. No channel was created, and no subscription was changed.",
+    ]);
+    for (const dir of [short, long]) expect(readdirSync(dir).filter((entry) => entry.startsWith("+"))).toEqual(["+fleet"]);
+  }, 60_000);
 });
 
 describe.skipIf(!NATIVE)("agent-mail 2.6: taken, for real", () => {
