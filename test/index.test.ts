@@ -96,7 +96,7 @@ async function until(what: () => boolean, ms = 5_000) {
 
 const saved = { ...process.env };
 afterEach(() => {
-  for (const key of ["FAKE_MODE", "FAKE_JSON", "FAKE_MAIL", "FAKE_BODY", "FAKE_LOG", "FAKE_RING", "FAKE_NAMES", "FAKE_SUBS", "AGENT_MAIL_NAME"]) {
+  for (const key of ["FAKE_MODE", "FAKE_JSON", "FAKE_MAIL", "FAKE_BODY", "FAKE_LOG", "FAKE_RING", "FAKE_NAMES", "FAKE_SUBS", "FAKE_CHANNELS", "AGENT_MAIL_NAME"]) {
     if (saved[key] === undefined) delete process.env[key];
     else process.env[key] = saved[key];
   }
@@ -612,5 +612,80 @@ describe("a name given with /mailbox, end to end", () => {
     expect(fresh.notices.pop()).toContain("agent-mail: inactive (no mailbox name for this session)");
     expect(process.env.AGENT_MAIL_NAME).toBeUndefined();
     f.emit("session_shutdown", { reason: "quit" }, fresh.ctx);
+  });
+});
+
+describe("/mailbox and a channel that does not exist, end to end", () => {
+  /** A session named pi on the fake agent-mail, in which only fleet exists; DIALOGS is what its Pi can ask with. */
+  async function session(mode: string, dialogs: Record<string, unknown>) {
+    const dir = mkdtempSync(join(tmpdir(), "pi-agent-mail-create-"));
+    process.env.FAKE_MODE = "named";
+    process.env.AGENT_MAIL_NAME = "pi";
+    process.env.FAKE_SUBS = join(dir, "subs");
+    process.env.FAKE_CHANNELS = join(dir, "channels");
+    process.env.FAKE_LOG = join(dir, "log");
+    writeFileSync(process.env.FAKE_CHANNELS, "");
+    const f = fakePi();
+    createAgentMailExtension({ bin: FAKE, env: process.env })(f.pi as any);
+    const c = fakeCtx(mode);
+    Object.assign(c.ctx.ui, dialogs);
+    f.emit("session_start", { reason: "startup" }, c.ctx);
+    for (;;) {
+      await f.commands.get("mail").handler("", c.ctx);
+      const said = c.notices.pop() as string | undefined;
+      if (said !== undefined && said.includes("agent-mail: pi@hera")) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    const read = (file: string) => (existsSync(file) ? readFileSync(file, "utf8") : "");
+    return { f, c, dir, channels: () => read(join(dir, "channels")), log: () => read(join(dir, "log")), subs: () => read(join(dir, "subs")) };
+  }
+
+  test("the command asks through the session's own dialogs, creates the channel with the typed purpose, and wires it", async () => {
+    const asked: string[][] = [];
+    const s = await session("rpc", {
+      confirm: async (title: string, message: string) => {
+        asked.push(["confirm", title, message]);
+        return true;
+      },
+      input: async (title: string, placeholder: string) => {
+        asked.push(["input", title, placeholder]);
+        return "Treasury work; $(id) `id` --wake";
+      },
+    });
+    await s.f.commands.get("mailbox").handler("pi +treasury-fleet", s.c.ctx);
+    const text = s.c.notices.pop() as string;
+    expect(asked.map((one) => one.slice(0, 2))).toEqual([
+      ["confirm", "Create the channel +treasury-fleet?"],
+      ["input", "Purpose of +treasury-fleet: one line, at most 200 characters. Empty, or Esc, creates nothing."],
+    ]);
+    expect(text.split("\n").slice(0, 2)).toEqual(["agent-mail: created +treasury-fleet, with the purpose: Treasury work; $(id) `id` --wake", "agent-mail: pi joined: +fleet, +treasury-fleet"]);
+    expect(s.channels()).toBe("treasury-fleet\n");
+    // One argument, as typed: no shell read it, and agent-mail cannot take it for an option.
+    expect(s.log()).toBe("--purpose=Treasury work; $(id) `id` --wake\n");
+    expect(s.subs()).toBe("treasury-fleet\n");
+    s.f.emit("session_shutdown", { reason: "quit" }, s.c.ctx);
+    rmSync(s.dir, { recursive: true, force: true });
+  });
+
+  test("a declined dialog creates nothing and subscribes to nothing", async () => {
+    const s = await session("rpc", { confirm: async () => false, input: async () => "never asked" });
+    await s.f.commands.get("mailbox").handler("pi +treasury-fleet", s.c.ctx);
+    const text = s.c.notices.pop() as string;
+    expect(text.split("\n")[0]).toBe("agent-mail: +treasury-fleet does not exist and was not created: you declined, or dismissed the dialog.");
+    expect(s.channels()).toBe("");
+    expect(s.log()).toBe("");
+    expect(s.subs()).toBe("");
+    s.f.emit("session_shutdown", { reason: "quit" }, s.c.ctx);
+    rmSync(s.dir, { recursive: true, force: true });
+  });
+
+  test("a Pi without dialogs is never asked and creates nothing", async () => {
+    // A context whose ui has no confirm and no input: the command wires as it always did.
+    const s = await session("rpc", {});
+    await s.f.commands.get("mailbox").handler("pi +treasury-fleet", s.c.ctx);
+    expect(s.channels()).toBe("");
+    expect(s.log()).toBe("");
+    s.f.emit("session_shutdown", { reason: "quit" }, s.c.ctx);
+    rmSync(s.dir, { recursive: true, force: true });
   });
 });

@@ -111,24 +111,37 @@ pi26)
 named)
     # agent-mail 2.6 for a session whose title binds nothing (FAKE_NAMES is the problem it gives):
     # it answers as the session AGENT_MAIL_NAME names, once that is set. Each quiet subscribe
-    # beyond the default channel is kept in the file FAKE_SUBS, so that pending shows it.
+    # beyond the default channel is kept in the file FAKE_SUBS, so that pending shows it. With
+    # FAKE_CHANNELS, a file, only fleet and the channels named in it exist: `channel create`
+    # adds one (and notes its purpose argument in FAKE_LOG), and `pending NAME --format json
+    # --channel C` shows C pinned, and missing unless it exists.
     full() {
         more=
         if [ -n "$FAKE_SUBS" ] && [ -s "$FAKE_SUBS" ]; then
             more=$(sort -u "$FAKE_SUBS" | awk '{ printf ", {\"name\": \"%s\", \"unread\": 0, \"wake\": false, \"write\": false, \"pinned\": false, \"missing\": false}", $1 }')
+        fi
+        if [ -n "$2" ] && [ "$2" != fleet ] && ! { [ -n "$FAKE_SUBS" ] && grep -qx -- "$2" "$FAKE_SUBS" 2>/dev/null; }; then
+            gone=true
+            if [ -z "$FAKE_CHANNELS" ] || grep -qx -- "$2" "$FAKE_CHANNELS" 2>/dev/null; then gone=false; fi
+            more="$more, {\"name\": \"$2\", \"unread\": 0, \"wake\": false, \"write\": false, \"pinned\": true, \"missing\": $gone}"
         fi
         printf '{"v": 1, "agent_mail": "2.6.0", "name": "%s", "host": "hera", "paused": false, "direct": 0, "broadcast": 0, "channels": [{"name": "fleet", "unread": 0, "wake": false, "write": false, "pinned": false, "missing": false}%s], "write_targets": [], "default_channel": "fleet", "ring": null, "last_delivery": null}\n' "$1" "$more"
     }
     case "$1 $2" in
     "pending --format")
         if [ -n "$AGENT_MAIL_NAME" ]; then
-            full "$AGENT_MAIL_NAME"
+            full "$AGENT_MAIL_NAME" ""
         else
             printf '{"v": 1, "agent_mail": "2.6.0", "name": null, "error": "no_identity", "problem": "%s"}\n' "$FAKE_NAMES"
             exit 1
         fi
         ;;
-    "pending "*) full "$2" ;;
+    "pending "*) full "$2" "$6" ;;
+    "channel create")
+        echo "$3" >>"$FAKE_CHANNELS"
+        printf '%s\n' "$4" >>"$FAKE_LOG"
+        printf '+%s\n' "$3"
+        ;;
     "taken agent-mail")
         printf '%s\n' '{"v": 1, "agent_mail": "2.6.0", "name": null, "error": "reserved_name", "problem": "the mailbox name '"'"'agent-mail'"'"' is reserved"}'
         exit 1

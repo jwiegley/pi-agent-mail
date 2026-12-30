@@ -9,7 +9,7 @@
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
-import { type Config, Controller, type Deps, type ProcessSlot } from "./controller.ts";
+import { type Asker, type Config, Controller, type Deps, type ProcessSlot } from "./controller.ts";
 import { handoverAgentMail, runAgentMail, sessionEnvironment, startDoorbell, startedBy } from "./process.ts";
 import { deliveryLine, type Theme } from "./render.ts";
 import { guardBash } from "./tools.ts";
@@ -116,6 +116,19 @@ function processSlot(): ProcessSlot {
 function unref<T extends { unref?: () => unknown }>(timer: T): T {
   timer.unref?.();
   return timer;
+}
+
+/**
+ * The dialogs of the session a command was typed in, for /mailbox to ask before it creates a
+ * channel; null where Pi has none (print and JSON modes), so that nothing is created there.
+ */
+function asker(ctx: ExtensionContext): Asker | null {
+  const ui = ctx.hasUI ? (ctx.ui as Partial<ExtensionContext["ui"]> | undefined) : undefined;
+  if (typeof ui?.confirm !== "function" || typeof ui?.input !== "function") return null;
+  return {
+    confirm: (title, message) => ctx.ui.confirm(title, message),
+    input: (title, placeholder) => ctx.ui.input(title, placeholder),
+  };
 }
 
 /**
@@ -322,11 +335,11 @@ export function createAgentMailExtension(options: AgentMailOptions = {}): (pi: E
     });
 
     pi.registerCommand("mailbox", {
-      description: "agent-mail: join this session's mailbox and wire its topics: /mailbox [NAME] [+topic | ++topic | !+topic | !++topic ...]",
+      description: "agent-mail: join this session's mailbox and wire its topics, asking before it creates a missing one: /mailbox [NAME] [+topic | ++topic | !+topic | !++topic ...]",
       handler: async (args, ctx) => {
         let text: string;
         if (options.disabled) text = "agent-mail: off (PI_AGENT_MAIL=off)";
-        else if (controller) text = await controller.mailbox(args);
+        else if (controller) text = await controller.mailbox(args, asker(ctx));
         else text = "agent-mail: not started";
         if (ctx.hasUI) ctx.ui.notify(text, "info");
       },

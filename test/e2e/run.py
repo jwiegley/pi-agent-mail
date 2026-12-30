@@ -10,8 +10,9 @@ reads and delivers itself, with no receive call; a receive the model tries
 anyway, blocked; the other mail tools through the real pi-mcp-adapter beside
 the extension's lock; the bash guard; /mail; a session replacement; /mailbox
 NAME in a session whose title is reserved; a /mailbox line that names a
-channel that does not exist, refused with the reason and the next step and
-wired once the channel is made; and that no doorbell outlives Pi.
+channel that does not exist, which is created only once the dialogs were
+answered with a confirmation and a purpose, and is then wired; and that no
+doorbell outlives Pi.
 With an older agent-mail it checks the wake notice and the model's receive.
 
 Environment:
@@ -236,11 +237,22 @@ class Pi:
                     self.seen = len(self.events)
                 return event
 
-    def request(self, ident, kind, **fields):
+    def send(self, message):
         stdin = self.process.stdin
         assert stdin is not None
-        stdin.write((json.dumps({"id": ident, "type": kind, **fields}) + "\n").encode())
+        stdin.write((json.dumps(message) + "\n").encode())
         stdin.flush()
+
+    def dialog(self, method, what):
+        """The next dialog of that METHOD (confirm, input) that an extension opens: its request."""
+        return self.wait(lambda e: e.get("type") == "extension_ui_request" and e.get("method") == method, what)
+
+    def answer(self, request, **fields):
+        """Answer a dialog as John would: confirmed=True or False, value="text", or cancelled=True."""
+        self.send({"type": "extension_ui_response", "id": request["id"], **fields})
+
+    def request(self, ident, kind, **fields):
+        self.send({"id": ident, "type": kind, **fields})
         response = self.wait(
             lambda e: e.get("type") == "response" and e.get("id") == ident, f"response to {ident}", advance=False
         )
@@ -547,40 +559,82 @@ def legacy_run(program):
 
 
 def joining_run(program):
-    """/mailbox names a channel that does not exist: the notice gives the reason, what was wired,
-    what was not and what to type; once the channel exists the same line wires it."""
+    """/mailbox names a channel that does not exist. Pi asks John, in dialogs, whether to create
+    it and for its purpose: declined, or with no purpose, nothing is created and no subscription
+    changes; confirmed, the channel is created with the purpose he typed and wired as the line
+    asks. The mailbox itself is read after each answer."""
     with TemporaryDirectory() as root:
         mailbox = Mailbox(Path(root), program)
         mailbox.run("channel", "create", "fleet", "--purpose", "the default channel, which every join subscribes to")
         pi = Pi(mailbox, program, set_bin=not USE_ENTRY_BIN)
-        pi.wait(status(f"✉ {NAME} · +notes · ++ops"), "the light before the join")
-        line = f"/mailbox {NAME} ++ops +treasury-fleet"
-        pi.prompt("join-1", line)
-        said = pi.wait(notice("subscribe +treasury-fleet failed"), "the refused join")["message"]
-        lines = said.split("\n")
-        ok(lines[0] == "agent-mail: subscribe +treasury-fleet failed; the wiring stopped there.", f"the step is not named: {lines[0]}")
-        ok(lines[1] == "why: agent-mail exited 1: there is no channel +treasury-fleet", f"the reason is not shown: {lines[1]}")
-        ok(lines[2] == "done before it: dropped +notes, +fleet, ++ops", f"what was done is wrong: {lines[2]}")
-        ok(lines[3] == "not done: +treasury-fleet", f"what was not done is wrong: {lines[3]}")
-        ok(
-            lines[4].startswith("next: in a shell, `agent-mail channels` lists the channels that exist.")
-            and 'agent-mail channel create treasury-fleet --purpose "TEXT"' in lines[4],
-            f"the next step is not given: {lines[4]}",
-        )
-        # The mailbox itself agrees with the notice, and so do the details under it.
-        subscribed = {c["name"]: c["wake"] for c in json.loads(mailbox.run("pending", NAME, "--format", "json"))["channels"]}
-        ok(subscribed == {"fleet": False, "ops": True}, f"the subscriptions after the refusal: {subscribed}")
-        details = "\n".join(lines[5:])
-        ok("+ops:" in details and "+fleet:" in details, f"the details lack what was wired: {details}")
-        ok("+notes" not in details and "+treasury-fleet" not in details, f"the details show what is not subscribed: {details}")
-        # The fix the notice names, then the same line again.
-        mailbox.run("channel", "create", "treasury-fleet", "--purpose", "end-to-end channel made after the refusal")
-        pi.prompt("join-2", line)
-        joined = pi.wait(notice(f"{NAME} joined:"), "the join after the channel was made")["message"]
-        ok(f"agent-mail: {NAME} joined: +fleet, ++ops, +treasury-fleet" in joined, f"the join line's answer: {joined}")
-        subscribed = {c["name"]: c["wake"] for c in json.loads(mailbox.run("pending", NAME, "--format", "json"))["channels"]}
-        ok(subscribed == {"fleet": False, "ops": True, "treasury-fleet": False}, f"the subscriptions after the join: {subscribed}")
+        light = f"✉ {NAME} · +notes · ++ops"
+        pi.wait(status(light), "the light before the join")
+        line = f"/mailbox {NAME} ++ops !+treasury-fleet"
+        before = {"notes": False, "ops": True}
+
+        def subscribed():
+            return {c["name"]: c["wake"] for c in json.loads(mailbox.run("pending", NAME, "--format", "json"))["channels"]}
+
+        def exists():
+            return (Path(root) / "mailbox" / "+treasury-fleet").exists()
+
+        def ask(ident):
+            # The command's response comes only once its dialogs are answered, so it is not waited for here.
+            pi.send({"id": ident, "type": "prompt", "message": line})
+            asked = pi.dialog("confirm", "the question whether to create the channel")
+            ok(asked.get("title") == "Create the channel +treasury-fleet?", f"the question: {asked}")
+            ok("no command removes or renames one" in (asked.get("message") or ""), f"the question does not warn: {asked}")
+            return asked
+
+        def cancelled(why):
+            said = pi.wait(notice("was not created"), "the notice of a channel that was not created")["message"]
+            lines = said.split("\n")
+            ok(lines[0] == f"agent-mail: +treasury-fleet does not exist and was not created: {why}.", f"the notice: {lines[0]}")
+            ok(lines[1] == "wired: nothing. No channel was created, and no subscription was changed.", f"what was wired: {lines[1]}")
+            ok(lines[2] == "not wired: drop +notes, +fleet, ++ops, !+treasury-fleet", f"what was not wired: {lines[2]}")
+            ok(lines[3].startswith("next: run the same /mailbox line again to be asked again, or leave +treasury-fleet out of the line."), f"the next step: {lines[3]}")
+            ok("failed" not in said, f"a declined creation is called a failure: {said}")
+            ok(not exists(), "a channel was created though John did not confirm it with a purpose")
+            ok(subscribed() == before, f"the subscriptions changed: {subscribed()}")
+
+        # Declined.
+        pi.answer(ask("join-1"), confirmed=False)
+        cancelled("you declined, or dismissed the dialog")
+        # The dialog dismissed.
+        pi.answer(ask("join-2"), cancelled=True)
+        cancelled("you declined, or dismissed the dialog")
+        # Confirmed, and then no purpose: an empty one, and the purpose dialog dismissed.
+        pi.answer(ask("join-3"), confirmed=True)
+        wanted = pi.dialog("input", "the question for the purpose")
+        ok(wanted.get("title") == "Purpose of +treasury-fleet: one line, at most 200 characters. Empty, or Esc, creates nothing.", f"the purpose dialog: {wanted}")
+        pi.answer(wanted, value="   ")
+        cancelled("the purpose was empty")
+        pi.answer(ask("join-4"), confirmed=True)
+        pi.answer(pi.dialog("input", "the question for the purpose"), cancelled=True)
+        cancelled("the dialog for its purpose was dismissed")
+
+        # Confirmed, with a purpose that a shell or an option parser would misread.
+        purpose = "Treasury work; $(touch SHELL-RAN) `id` --wake 'quoted'"
+        pi.answer(ask("join-5"), confirmed=True)
+        pi.answer(pi.dialog("input", "the question for the purpose"), value=f"  {purpose}\t")
+        joined = pi.wait(notice(f"{NAME} joined:"), "the join after the channel was created")["message"]
+        lines = joined.split("\n")
+        ok(lines[0] == f"agent-mail: created +treasury-fleet, with the purpose: {purpose}", f"what was created: {lines[0]}")
+        ok(lines[1] == f"agent-mail: {NAME} joined: dropped +notes, +fleet, ++ops, !+treasury-fleet", f"the join: {lines[1]}")
+        ok(exists(), "the channel was not created")
+        ok(f"+treasury-fleet (you, quiet, write): {purpose};" in mailbox.run("channels", NAME), f"the channel's purpose in the mailbox: {mailbox.run('channels', NAME)}")
+        status_now = json.loads(mailbox.run("pending", NAME, "--format", "json"))
+        ok(subscribed() == {"fleet": False, "ops": True, "treasury-fleet": False}, f"the subscriptions after the join: {subscribed()}")
+        ok(status_now["write_targets"] == ["treasury-fleet"], f"the write target: {status_now['write_targets']}")
+        ok(not any(Path(root).rglob("SHELL-RAN")), "the purpose was run by a shell")
         pi.wait(status(f"✉ {NAME} · ++ops · +treasury-fleet"), "the light after the join")
+
+        # The same line again: the channel exists, so nothing is asked.
+        seen = len(pi.events)
+        pi.prompt("join-6", line)
+        pi.wait(notice(f"{NAME} joined: +fleet, ++ops, !+treasury-fleet"), "the join without a question")
+        dialogs = [e for e in pi.events[seen:] if e.get("type") == "extension_ui_request" and e.get("method") in ("confirm", "input", "select", "editor")]
+        ok(dialogs == [], f"an existing channel was asked about: {dialogs}")
         ok(pi.close() == 0, "Pi did not exit cleanly")
 
 
@@ -597,11 +651,12 @@ def main():
         joining_run(program)
     else:
         full_run(program, adapter)
+        joining_run(program)
     replacement_run(program)
     legacy = os.environ.get("PI_AGENT_MAIL_LEGACY_BIN")
     if legacy:
         legacy_run(legacy)
-    runs = ("native, naming, joining" if reader else "full") + (" with the adapter" if adapter else " without the adapter") + ", replacement" + (", legacy" if legacy else "")
+    runs = ("native, naming, joining" if reader else "full, joining") + (" with the adapter" if adapter else " without the adapter") + ", replacement" + (", legacy" if legacy else "")
     print(f"e2e: {CHECKS} assertions passed; {EVENTS} events, none an extension error ({runs})")
 
 

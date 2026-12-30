@@ -87,6 +87,18 @@ export function isMailName(value: unknown): value is string {
   return typeof value === "string" && value.length <= 64 && NAME_RE.test(value) && !value.endsWith("-");
 }
 
+/**
+ * TEXT as one line, as agent-mail keeps a channel's purpose: escape sequences and every control
+ * or format character become a space, runs of white space one space, and the ends are trimmed.
+ */
+export function oneLine(text: string): string {
+  return text
+    .replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, " ")
+    .replace(/\p{C}+/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 /** Text for display: escape sequences and control characters out, one line, at most MAX chars. */
 export function cleanText(text: string, max: number): string {
   const plain = text
@@ -442,6 +454,12 @@ export type Refusal =
   | { kind: "invalid_channel" }
   | { kind: "pinned" }
   | { kind: "too_many"; have: number; most: number }
+  /** Of `channel create`: the mailbox already has +CHANNEL, a channel or something else of that name. */
+  | { kind: "exists" }
+  /** Of `channel create`: a session has the name, and a channel cannot take a session's name. */
+  | { kind: "name_taken" }
+  | { kind: "no_purpose" }
+  | { kind: "purpose_long"; have: number; most: number }
   /** agent-mail could not open the name's reader lock file at all: a fault of the file, and no sign of another reader. */
   | { kind: "lock_file" }
   /** Another process holds the name's reader lock; PID and its SESSION when the lock's line names them. Never the line's host. */
@@ -466,9 +484,10 @@ function literal(text: string): string {
 }
 
 /**
- * Read what a failed `agent-mail subscribe NAME CHANNEL` or `unsubscribe NAME CHANNEL` wrote to
- * standard error (see Refusal). NAME and CHANNEL are the ones the command was given: a line
- * about any other name or channel is not recognized.
+ * Read what a failed `agent-mail subscribe NAME CHANNEL`, `unsubscribe NAME CHANNEL` or
+ * `channel create CHANNEL` wrote to standard error (see Refusal). NAME and CHANNEL are the ones
+ * the command was given (NAME is the session's, for a creation too): a line about any other
+ * name or channel is not recognized.
  */
 export function parseRefusal(stderr: string, name: string, channel: string): Refusal {
   const raw = stderr.split(/\r?\n/);
@@ -497,6 +516,10 @@ export function parseRefusal(stderr: string, name: string, channel: string): Ref
   if (is(`^the channel name '${c}' is reserved$`)) return { kind: "reserved_channel" };
   if (is("^invalid channel name ")) return { kind: "invalid_channel" };
   if (is(`^\\+${c} is pinned in the settings, `)) return { kind: "pinned" };
+  if (is(`^\\+${c} already exists$`)) return { kind: "exists" };
+  if (is(`^a session named ${c} has a member record, so \\+${c} cannot be a channel$`)) return { kind: "name_taken" };
+  if (is("^a channel needs a purpose$")) return { kind: "no_purpose" };
+  if ((m = is("^the purpose is ([0-9]{1,7}) characters; at most ([0-9]{1,4})$"))) return { kind: "purpose_long", have: Number(m[1]), most: Number(m[2]) };
   if ((m = is(`^${n} already has ([0-9]{1,4}) subscriptions; at most ([0-9]{1,4})$`))) return { kind: "too_many", have: Number(m[1]), most: Number(m[2]) };
   if ((m = is(`^another reader of ${n} holds its lock \\(${HOLDER_PART}\\)`))) {
     return { kind: "lock_held", pid: Number(m[1]), session: m[2] === undefined ? null : Number(m[2]) };

@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { parseRefusal, parseRingLine, parseStatus, parseTaken, versionAtLeast } from "../src/contract.ts";
+import { createAgentMailExtension } from "../src/index.ts";
 import { handoverAgentMail, runAgentMail, startDoorbell } from "../src/process.ts";
 
 const PROGRAM = process.env.PI_AGENT_MAIL_TEST_BIN;
@@ -313,6 +314,176 @@ describe.skipIf(!NATIVE)("agent-mail 2.6 as the extension's reader, for real", (
     expect(parseRefusal(held.stderr, "joiner", "wired")).toMatchObject({ kind: "lock_held", pid: other.pid, session: null });
     other.kill("SIGKILL");
   }, 60_000);
+
+  test("/mailbox creates a missing channel only after a confirmation and a purpose, against the real program", async () => {
+    // The extension itself, in a stand-in for Pi, on the private mailbox: its dialogs are answered here as John would.
+    const answers: Array<boolean | string | undefined> = [];
+    const dialogs: string[] = [];
+    const notices: string[] = [];
+    const handlers = new Map<string, Array<(event: unknown, ctx: unknown) => unknown>>();
+    const commands = new Map<string, { handler: (args: string, ctx: unknown) => Promise<void> }>();
+    const pi = {
+      appendEntry() {},
+      registerMessageRenderer() {},
+      on(event: string, handler: (event: unknown, ctx: unknown) => unknown) {
+        handlers.set(event, [...(handlers.get(event) ?? []), handler]);
+        return () => {};
+      },
+      registerCommand(name: string, options: { handler: (args: string, ctx: unknown) => Promise<void> }) {
+        commands.set(name, options);
+      },
+      sendMessage() {},
+      getActiveTools: () => ["read", "bash", "mcp"],
+    };
+    const ui: Record<string, unknown> = {
+      setStatus() {},
+      notify: (text: string) => notices.push(text),
+      theme: { fg: (_color: string, text: string) => text },
+      confirm: async (title: string) => {
+        dialogs.push(title);
+        if (answers.length === 0) throw new Error(`a dialog nobody expected: ${title}`);
+        return answers.shift();
+      },
+      input: async (title: string) => {
+        dialogs.push(title);
+        if (answers.length === 0) throw new Error(`a dialog nobody expected: ${title}`);
+        return answers.shift();
+      },
+    };
+    const ctx = { mode: "rpc", hasUI: true, sessionManager: { getLatestCustomEntry: () => undefined }, isIdle: () => true, ui };
+    createAgentMailExtension({ bin: PROGRAM as string, env: env({ AGENT_MAIL_NAME: "maker" }) })(pi as any);
+    const emit = (event: string, payload: unknown) => (handlers.get(event) ?? []).map((handler) => handler(payload, ctx));
+    const mailbox = async (line: string, ...said: Array<boolean | string | undefined>) => {
+      answers.splice(0, answers.length, ...said);
+      dialogs.length = 0;
+      notices.length = 0;
+      await (commands.get("mailbox") as { handler: (args: string, ctx: unknown) => Promise<void> }).handler(line, ctx);
+      expect(answers).toEqual([]);
+      return (notices.pop() as string).split("\n");
+    };
+    const channelsThere = () => readdirSync(join(root, "mailbox")).filter((entry) => entry.startsWith("+")).sort();
+    const subscribed = () => {
+      const status = parseStatus(am(["pending", "maker", "--format", "json"]));
+      return status.kind === "ok" ? status.status.channels.map((c) => `${c.write ? "!" : ""}${c.wake ? "++" : "+"}${c.name}`) : [status.kind];
+    };
+    const purposeOf = (channel: string) => (am(["channels"]).split("\n").find((entry) => entry.startsWith(`+${channel}: `)) ?? "").replace(/; [0-9]+ post\(s\).*$/, "");
+    const CONFIRM = (channel: string) => `Create the channel +${channel}?`;
+    const PURPOSE = (channel: string) => `Purpose of +${channel}: one line, at most 200 characters. Empty, or Esc, creates nothing.`;
+
+    if (!channelsThere().includes("+fleet")) am(["channel", "create", "fleet", "--purpose", "the default channel"]);
+    am(["channel", "create", "standing", "--purpose", "a channel that exists already"]);
+    am(["subscribe", "maker", "standing", "--wake"]);
+    emit("session_start", { reason: "startup" });
+    try {
+      // The extension is up once /mail shows the session.
+      for (let tries = 0; ; tries++) {
+        await (commands.get("mail") as { handler: (args: string, ctx: unknown) => Promise<void> }).handler("", ctx);
+        if ((notices.pop() ?? "").includes("agent-mail: maker@")) break;
+        if (tries > 200) throw new Error("the extension did not start");
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      const start = channelsThere();
+      const untouched = ["++standing"];
+      expect(subscribed()).toEqual(untouched);
+
+      // Declined, dismissed, an empty purpose, a dismissed purpose, a purpose that is too long: nothing is created, nothing is wired.
+      const refusals: Array<[Array<boolean | string | undefined>, string[], string]> = [
+        [[false], [CONFIRM("made")], "you declined, or dismissed the dialog"],
+        [[undefined], [CONFIRM("made")], "you declined, or dismissed the dialog"],
+        [[true, " \t "], [CONFIRM("made"), PURPOSE("made")], "the purpose was empty"],
+        [[true, undefined], [CONFIRM("made"), PURPOSE("made")], "the dialog for its purpose was dismissed"],
+        [[true, "x".repeat(201)], [CONFIRM("made"), PURPOSE("made")], "the purpose is 201 characters, and agent-mail allows 200"],
+      ];
+      for (const [said, asked, why] of refusals) {
+        const lines = await mailbox("maker !+made", ...said);
+        expect(dialogs).toEqual(asked);
+        expect(lines.slice(0, 3)).toEqual([
+          `agent-mail: +made does not exist and was not created: ${why}.`,
+          "wired: nothing. No channel was created, and no subscription was changed.",
+          "not wired: drop +standing, +fleet, !+made",
+        ]);
+        expect(channelsThere()).toEqual(start);
+        expect(subscribed()).toEqual(untouched);
+      }
+
+      // Two missing channels on one line, the second declined: the first, though confirmed, is not created either.
+      let lines = await mailbox("maker +made ++second", true, "the first", false);
+      expect(dialogs).toEqual([CONFIRM("made"), PURPOSE("made"), CONFIRM("second")]);
+      expect(lines.slice(0, 2)).toEqual([
+        "agent-mail: +second does not exist and was not created: you declined, or dismissed the dialog.",
+        "agent-mail: not created either, though you confirmed it: +made. The line was cancelled before anything was created.",
+      ]);
+      expect(channelsThere()).toEqual(start);
+      expect(subscribed()).toEqual(untouched);
+
+      // A creation that agent-mail refuses: a session has the name. Nothing is wired.
+      am(["subscribe", "a-session", "standing"]);
+      lines = await mailbox("maker +a-session", true, "a purpose");
+      expect(lines.slice(0, 5)).toEqual([
+        "agent-mail: channel create +a-session failed; the wiring stopped there.",
+        "why: agent-mail exited 1: a session is named a-session, and a channel cannot take a session's name",
+        "the mailbox does not show +a-session: it was not created.",
+        "wired: nothing. No subscription was changed.",
+        "not wired: drop +standing, +fleet, +a-session",
+      ]);
+      expect(channelsThere()).toEqual(start);
+      expect(subscribed()).toEqual(untouched);
+
+      // Two missing channels, both confirmed, each with its own purpose; an existing one on the same line is not asked about.
+      const typed = "Treasury work; $(touch SHELL-RAN) `id` --wake\n 'quoted' ";
+      const kept = "Treasury work; $(touch SHELL-RAN) `id` --wake 'quoted'";
+      lines = await mailbox("maker !+made ++standing ++second", true, typed, true, "--help");
+      expect(dialogs).toEqual([CONFIRM("made"), PURPOSE("made"), CONFIRM("second"), PURPOSE("second")]);
+      expect(lines.slice(0, 3)).toEqual([
+        `agent-mail: created +made, with the purpose: ${kept}`,
+        "agent-mail: created +second, with the purpose: --help",
+        "agent-mail: maker joined: +fleet, !+made, ++standing, ++second",
+      ]);
+      expect(channelsThere()).toEqual([...start, "+made", "+second"].sort());
+      expect(purposeOf("made")).toBe(`+made: ${kept}`);
+      expect(purposeOf("second")).toBe("+second: --help");
+      expect(subscribed()).toEqual(["+fleet", "!+made", "++second", "++standing"]);
+      expect(readdirSync(root).includes("SHELL-RAN") || readdirSync(process.cwd()).includes("SHELL-RAN")).toBe(false);
+
+      // Existing channels: no dialog, and the line is wired as it always was.
+      lines = await mailbox("maker +made +standing");
+      expect(dialogs).toEqual([]);
+      expect(lines[0]).toBe("agent-mail: maker joined: dropped +second, +fleet, +made, +standing");
+      expect(channelsThere()).toEqual([...start, "+made", "+second"].sort());
+
+      // A Pi with no dialog: nothing is created, and the notice says how to make the channel by hand.
+      delete ui.confirm;
+      delete ui.input;
+      lines = await mailbox("maker +third");
+      expect(lines.slice(0, 2)).toEqual(["agent-mail: subscribe +third failed; the wiring stopped there.", "why: agent-mail exited 1: there is no channel +third"]);
+      expect(lines[4]).toContain('agent-mail channel create third --purpose "TEXT"');
+      expect(channelsThere()).toEqual([...start, "+made", "+second"].sort());
+    } finally {
+      emit("session_shutdown", { reason: "quit" });
+      (globalThis as any)[Symbol.for("pi-agent-mail/process-slot")] = undefined;
+      (globalThis as any)[Symbol.for("pi-agent-mail/name-binding")] = undefined;
+      await new Promise((resolve) => setTimeout(resolve, 1_500));
+    }
+  }, 120_000);
+
+  test("the refusals of a real channel create are each read by their kind", async () => {
+    const refusal = async (channel: string, purpose: string) => {
+      const result = await runAgentMail(PROGRAM as string, ["channel", "create", channel, `--purpose=${purpose}`], { env: env() });
+      expect(result.code).toBe(1);
+      return parseRefusal(result.stderr, "maker", channel);
+    };
+    expect(await refusal("made", "again")).toEqual({ kind: "exists" });
+    expect(await refusal("a-session", "p")).toEqual({ kind: "name_taken" });
+    expect(await refusal("fresh", " \t")).toEqual({ kind: "no_purpose" });
+    expect(await refusal("fresh", "y".repeat(201))).toEqual({ kind: "purpose_long", have: 201, most: 200 });
+    expect(await refusal("all", "p")).toEqual({ kind: "reserved_channel" });
+    // pending with --channel says whether a channel is there, and writes nothing: no subscription comes of it.
+    const asked = parseStatus((await runAgentMail(PROGRAM as string, ["pending", "maker", "--format", "json", "--channel", "fresh"], { env: env() })).stdout);
+    expect(asked.kind === "ok" && asked.status.channels.find((c) => c.name === "fresh")).toMatchObject({ missing: true, pinned: true });
+    const after = parseStatus(am(["pending", "maker", "--format", "json"]));
+    expect(after.kind === "ok" && after.status.channels.some((c) => c.name === "fresh")).toBe(false);
+    expect(readdirSync(join(root, "mailbox")).includes("+fresh")).toBe(false);
+  });
 
   test("taken refuses a reserved name, as JSON", () => {
     const result = spawnSync(PROGRAM as string, ["taken", "agent-mail"], { env: env(), encoding: "utf8" });

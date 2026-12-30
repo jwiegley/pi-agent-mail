@@ -65,11 +65,28 @@ the runtime directory and asks for no other name. Once every step was accepted t
 joined, and a check for waiting mail that fails afterwards is reported as that, never as a failed
 step. When a hand-over to the agent cannot be made, the notice lists the calls not made, and apart
 from them which of those subscriptions the mailbox already shows and which it does not. Running the same line again is always safe: what
-is already wired stays as it is. The commonest
-refusal is a channel that does not exist: a channel is made once, by hand, with
-`agent-mail channel create NAME --purpose "TEXT"`, and `agent-mail channels` lists those that
-exist. Mail that already waits is delivered when the wiring is done. `/mailbox` alone shows
+is already wired stays as it is. Mail that already waits is delivered when the wiring is done. `/mailbox` alone shows
 what `/mail` shows. It needs agent-mail 2.3.0 or later.
+
+A topic whose channel does not exist is created by `/mailbox`, but only after John said so in the
+session he typed the line in. For each missing channel Pi opens two dialogs: a confirmation that
+names the channel (`Create the channel +a?`), and then a line for its purpose, which every session
+sees in `agent-mail channels` (one line, at most 200 characters). All the dialogs come before
+anything is created. Declining, dismissing a dialog, or giving an empty or too long purpose cancels
+the whole line: no channel is created, not even one confirmed before it, and no subscription is
+changed, since a line wired without the declined topic would drop the subscriptions it does not
+name. The notice then says which channel was not created and why, lists the line's steps as not
+wired, and says what to do. A confirmed channel is created with `agent-mail channel create`, with
+the purpose as one argument and through no shell, and is read back from the mailbox before the
+notice says `created +a, with the purpose: ...`; then the line is wired as it asks. A creation that
+agent-mail refuses (a name a session has, a reserved name, an unwritable mailbox) is reported as a
+failed step is, with `channel create +a failed`, the reason, what the mailbox shows, and the next
+step, and wires nothing. A channel cannot be removed or renamed, which is why a mistyped name is
+asked about and never created silently. Existing channels are wired with no dialog. Only this
+command, typed by John, creates a channel: mail cannot, the agent's turns cannot, and the agent's
+own `subscribe` tool still creates none. Where Pi has no dialog (print and JSON modes), nothing is
+created, and the notice of the refused subscribe says how to make the channel in a shell:
+`agent-mail channel create NAME --purpose "TEXT"`; `agent-mail channels` lists those that exist.
 
 NAME, when the session's agent-deck title gives a mailbox name, must be that name; nothing is
 changed otherwise, or when a word is not a topic spec. When the title gives none (a reserved

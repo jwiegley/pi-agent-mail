@@ -18,6 +18,7 @@ import {
   errorKind,
   errorWords,
   isMailName,
+  oneLine,
   parseRefusal,
   parseRingLine,
   parseStatus,
@@ -99,6 +100,17 @@ export interface Deps {
   sendWake(text: string, message: { display: boolean; details: WakeDetails }): void;
   setStatus(text: string | undefined): void;
   theme(): Theme;
+}
+
+/**
+ * The dialogs of the Pi session in which John typed a command: only /mailbox uses them, to ask
+ * before it creates a channel. Null where Pi has no dialog (print and JSON modes).
+ */
+export interface Asker {
+  /** True only when John confirmed; false when he declined or dismissed the dialog. */
+  confirm(title: string, message: string): Promise<boolean>;
+  /** The line John typed, or undefined when he dismissed the dialog. */
+  input(title: string, placeholder: string): Promise<string | undefined>;
 }
 
 export interface Config {
@@ -282,6 +294,14 @@ function stepReason(result: RunResult, refusal: Refusal, name: string, channel: 
         return `+${channel} is pinned in agent-mail's settings, so it cannot be dropped`;
       case "too_many":
         return `${name} already has ${refusal.have} subscriptions, and agent-mail allows ${refusal.most}`;
+      case "exists":
+        return `the mailbox already has something named +${channel}`;
+      case "name_taken":
+        return `a session is named ${channel}, and a channel cannot take a session's name`;
+      case "no_purpose":
+        return "agent-mail found the purpose empty";
+      case "purpose_long":
+        return `the purpose is ${refusal.have} characters, and agent-mail allows ${refusal.most}`;
       case "lock_file":
         return `agent-mail could not open ${name}'s reader lock file (a fault of the file or its directory; nothing says that another reader holds it)`;
       case "lock_held": {
@@ -318,6 +338,8 @@ function stepReason(result: RunResult, refusal: Refusal, name: string, channel: 
 }
 
 const AGAIN = "run the same /mailbox line again: what is already done stays as it is";
+/** agent-mail's limit for a channel's purpose, in characters. */
+const PURPOSE_MAX = 200;
 const RUNTIME =
   "agent-mail keeps its lock files in its runtime directory (`$AGENT_MAIL_RUNTIME_DIR`, else `/tmp/agent-mail-<your uid>`): it must be a directory of yours with mode 0700, and the files in it yours";
 const VERSIONS = "/reload this Pi session, and restart it if /mail still names the old agent-mail version";
@@ -341,7 +363,13 @@ function nextStep(result: RunResult, refusal: Refusal, name: string, channel: st
       return `next: \`agent-mail doctor\` in a shell names what is wrong with +${channel}, and writes nothing. Never repair a channel directory by hand while other sessions read it: ask in your own session first. Then ${AGAIN}.`;
     case "reserved_channel":
     case "invalid_channel":
+    case "name_taken":
       return "next: choose another channel name (lower-case letters, digits, dots and single hyphens), and run /mailbox with it.";
+    case "no_purpose":
+    case "purpose_long":
+      return "next: run the same /mailbox line again, and give a purpose of one line and at most 200 characters.";
+    case "exists":
+      return `next: \`agent-mail doctor\` in a shell names what is wrong with +${channel}, and writes nothing. Never repair a channel directory by hand while other sessions read it: ask in your own session first. Then ${AGAIN}.`;
     case "pinned":
       return `next: a pinned channel stays until its pin leaves agent-mail's settings. To go on, ${AGAIN}.`;
     case "too_many":
@@ -1188,8 +1216,13 @@ export class Controller {
    * wiring at that step and says which step, why (in this extension's words, never agent-mail's
    * text), what was done before it, what the mailbox shows of the rest, and what to do next.
    * Never rejects.
+   *
+   * ASK is the dialogs of the session John typed the command in, or null where there are none.
+   * With it, a channel the line needs that does not exist is created first, but only after John
+   * confirmed it and gave its purpose, each in a dialog of its own (see createMissing). Only
+   * this command creates a channel, and only so: no mail and no turn of the agent reaches it.
    */
-  async mailbox(args: string): Promise<string> {
+  async mailbox(args: string, ask: Asker | null = null): Promise<string> {
     // What agent-mail has accepted so far and the step in hand, for the notice of a failure that nothing foresaw.
     const accepted: JoinStep[] = [];
     let current: JoinStep | null = null;
@@ -1228,8 +1261,9 @@ export class Controller {
       const mine = this.native ? ["--session", String(this.deps.pid)] : [];
       const named = new Set(line.specs.map((spec) => spec.channel));
       const all = named.has(status.defaultChannel) ? line.specs : [{ channel: status.defaultChannel, wake: false, write: false }, ...line.specs];
-      const steps: JoinStep[] = [
-        ...status.channels
+      // The steps of the line, from the subscriptions as FROM has them.
+      const plan = (from: MailStatus): JoinStep[] => [
+        ...from.channels
           .filter((channel) => !keep.has(channel.name) && !channel.pinned)
           .map((channel) => ({
             op: "unsubscribe" as const,
@@ -1250,6 +1284,22 @@ export class Controller {
           call: `subscribe {"channel": "${spec.channel}", "wake": ${spec.wake}, "write": ${spec.write}}`,
         })),
       ];
+      // The subscriptions as they are when the steps are made: read again after a creation,
+      // whose dialogs can stay open for as long as John likes.
+      let latest = status;
+      if (ask !== null) {
+        const made = await this.createMissing(name, status, all.map((spec) => spec.channel), ask, note, plan(status).map(pendingLabel).join(", "));
+        if (this.stopped) return "agent-mail: stopped";
+        // A notice: something was not created, so no subscription was changed.
+        if (typeof made === "string") return made;
+        if (made.length > 0) {
+          note = [...note, ...made];
+          await this.refresh();
+          if (this.stopped) return "agent-mail: stopped";
+          latest = this.status ?? status;
+        }
+      }
+      const steps = plan(latest);
       // What agent-mail accepted is not yet what the mailbox has: a pin in the settings overrides a
       // subscribe's flags, and a run can fail after its change was saved. So every list below is
       // made from the mailbox as read afterwards, and says so when it could not be read.
@@ -1353,6 +1403,151 @@ export class Controller {
         `next: /mail shows the subscriptions as the mailbox has them. Then ${AGAIN}. If it fails the same way, /reload this Pi session.`,
       ].join("\n");
     }
+  }
+
+  /**
+   * Whether the mailbox has the channel CHANNEL, as NAME's session reads it: asked with a
+   * `pending` that pins the channel for that one run, which writes nothing. "unknown" when
+   * agent-mail does not say (a reserved name, a mailbox that does not answer).
+   */
+  private async channelState(name: string, channel: string): Promise<"there" | "missing" | "unknown"> {
+    const result = await this.deps.run(["pending", name, "--format", "json", "--channel", channel]);
+    const parsed = result.spawnError || result.timedOut || result.truncated ? null : parseStatus(result.stdout);
+    if (parsed?.kind !== "ok" || result.code !== 0 || parsed.status.name !== name) return "unknown";
+    const found = parsed.status.channels.find((one) => one.name === channel);
+    return found === undefined ? "unknown" : found.missing ? "missing" : "there";
+  }
+
+  /**
+   * Before a /mailbox line is wired: create the channels among CHANNELS that do not exist, each
+   * only after John confirmed it and typed its purpose in dialogs of ASK. Every dialog comes
+   * first and every answer is checked, so that nothing is created while a question is open or
+   * an answer is no good; then each channel is created with `agent-mail channel create` and
+   * read back. A channel cannot be removed again, so the first answer that is not a plain yes
+   * with a usable purpose cancels the whole line: nothing is created and no subscription is
+   * changed (a line wired without the topic John declined would drop the subscriptions it does
+   * not name, the one he meant to type among them).
+   *
+   * Answers the lines that say what was created, to stand before the line's own notice, or,
+   * when the line is cancelled or agent-mail refuses a creation, the whole notice as one
+   * string. NOTE is what that notice starts with, and PLANNED the steps of the line, which it
+   * lists as not done. Never rejects.
+   */
+  private async createMissing(name: string, status: MailStatus, channels: readonly string[], ask: Asker, note: readonly string[], planned: string): Promise<string | string[]> {
+    const missing: string[] = [];
+    for (const channel of channels) {
+      const known = status.channels.find((one) => one.name === channel);
+      const state = known !== undefined && !known.missing ? "there" : await this.channelState(name, channel);
+      if (this.stopped) return "agent-mail: stopped";
+      if (state === "missing") missing.push(channel);
+    }
+    if (missing.length === 0) return [];
+    const plus = (list: readonly string[]): string => list.map((channel) => `+${channel}`).join(", ");
+    const byHand = (channel: string): string => `A channel can also be made in a shell: \`agent-mail channel create ${channel} --purpose "TEXT"\`.`;
+
+    // The dialogs: one confirmation and one purpose for each channel, until one is not given.
+    const purposes = new Map<string, string>();
+    for (const [index, channel] of missing.entries()) {
+      const isDefault = channel === status.defaultChannel;
+      let why: string | null = null;
+      try {
+        const confirmed = await ask.confirm(
+          `Create the channel +${channel}?`,
+          `agent-mail has no channel +${channel}${isDefault ? ", the default channel, which every /mailbox line subscribes to" : ""}. ` +
+            "A channel that is created is seen by every session on every Mailbox host, and no command removes or renames one. " +
+            "Decline if the name is mistyped: nothing is created then, and no subscription is changed.",
+        );
+        if (this.stopped) return "agent-mail: stopped";
+        if (confirmed !== true) why = "you declined, or dismissed the dialog";
+        else {
+          const typed = await ask.input(`Purpose of +${channel}: one line, at most ${PURPOSE_MAX} characters. Empty, or Esc, creates nothing.`, "what the channel is for");
+          if (this.stopped) return "agent-mail: stopped";
+          const text = typeof typed === "string" ? oneLine(typed) : "";
+          const length = [...text].length;
+          if (typeof typed !== "string") why = "the dialog for its purpose was dismissed";
+          else if (text === "") why = "the purpose was empty";
+          else if (length > PURPOSE_MAX) why = `the purpose is ${length} characters, and agent-mail allows ${PURPOSE_MAX}`;
+          else purposes.set(channel, text);
+        }
+      } catch (error) {
+        // Said in the notice itself: no run of agent-mail failed, so the light stays as it is.
+        why = `its dialog could not be shown (${errorKind(error)})`;
+      }
+      if (this.stopped) return "agent-mail: stopped";
+      if (why === null) continue;
+      const confirmed = [...purposes.keys()];
+      const unasked = missing.slice(index + 1);
+      return [
+        ...note,
+        `agent-mail: +${channel} does not exist and was not created: ${why}.`,
+        ...(confirmed.length > 0 ? [`agent-mail: not created either, though you confirmed ${confirmed.length === 1 ? "it" : "them"}: ${plus(confirmed)}. The line was cancelled before anything was created.`] : []),
+        ...(unasked.length > 0 ? [`agent-mail: not asked about, and not created: ${plus(unasked)}.`] : []),
+        "wired: nothing. No channel was created, and no subscription was changed.",
+        `not wired: ${planned}`,
+        `next: run the same /mailbox line again to be asked again, or leave +${channel} out of the line. ${byHand(channel)}`,
+        this.details(),
+      ].join("\n");
+    }
+
+    // The creations: each channel, with the purpose as John typed it, as one argument and through no shell.
+    const created: string[] = [];
+    const order = [...purposes.keys()];
+    for (const [index, channel] of order.entries()) {
+      const purpose = purposes.get(channel) as string;
+      let result: RunResult;
+      let thrown: string | null = null;
+      try {
+        result = await this.deps.run(["channel", "create", channel, `--purpose=${purpose}`]);
+      } catch (error) {
+        this.fail(error);
+        thrown = errorKind(error);
+        result = { code: null, signal: null, stdout: "", stderr: "", timedOut: false, truncated: false, aborted: false, spawnError: null };
+      }
+      if (this.stopped) return "agent-mail: stopped";
+      // A failed run is no proof that nothing was made, and an accepted one is no proof that
+      // this session's mailbox has the channel: either way it is read back.
+      const state = await this.channelState(name, channel);
+      if (this.stopped) return "agent-mail: stopped";
+      const accepted = thrown === null && result.code === 0;
+      const refusal = parseRefusal(result.stderr, name, channel);
+      if (accepted && state === "there") {
+        created.push(`agent-mail: created +${channel}, with the purpose: ${purpose}`);
+        continue;
+      }
+      if (!accepted && refusal.kind === "exists" && state === "there") {
+        created.push(`agent-mail: +${channel} exists now: another session made it meanwhile, so it was not created here, and your purpose for it was not used.`);
+        continue;
+      }
+      const shows =
+        state === "there"
+          ? `the mailbox shows +${channel} all the same: it exists now.`
+          : state === "missing"
+            ? `the mailbox does not show +${channel}: it was not created.`
+            : `whether +${channel} exists now is not known: agent-mail did not say afterwards.`;
+      const lines = accepted
+        ? [
+            `agent-mail: channel create +${channel} was accepted, but this session's mailbox does not show the channel; the wiring stopped there.`,
+            `why: ${state === "missing" ? "agent-mail made the channel somewhere this session does not read, or it has gone again" : "agent-mail did not say afterwards whether the channel is there"}`,
+          ]
+        : [`agent-mail: channel create +${channel} failed; the wiring stopped there.`, `why: ${stepReason(result, refusal, name, channel, "unknown", thrown)}`, shows];
+      const after = order.slice(index + 1);
+      const next = accepted
+        ? `next: \`agent-mail doctor ${name}\` in a shell says which mailbox this session reads and what is wrong with it, and writes nothing. Put that right, then ${AGAIN}.`
+        : state === "there"
+          ? `next: ${AGAIN}; +${channel} is wired then without a question.`
+          : nextStep(result, refusal, name, channel, "unknown", thrown);
+      return [
+        ...note,
+        ...lines,
+        ...(created.length > 0 ? ["created before it, and still there (a channel cannot be removed):", ...created] : []),
+        ...(after.length > 0 ? [`not created: ${plus(after)}, which you confirmed; the same /mailbox line asks about ${after.length === 1 ? "it" : "them"} again.`] : []),
+        "wired: nothing. No subscription was changed.",
+        `not wired: ${planned}`,
+        next,
+        this.details(),
+      ].join("\n");
+    }
+    return created;
   }
 
   /**
