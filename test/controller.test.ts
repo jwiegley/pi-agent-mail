@@ -957,7 +957,13 @@ describe("/mailbox: the join line, wired by the extension", () => {
       return undefined;
     });
   };
-  const wiring = (h: { runs: string[][] }) => h.runs.filter((args) => args[0] === "subscribe" || args[0] === "unsubscribe").map((args) => args.join(" "));
+  /** A run without the --dir=DIRECTORY that /mailbox puts first once a channel had to be created. */
+  const unpinned = (args: string[]) => (args[0]?.startsWith("--dir=") ? args.slice(1) : args);
+  const wiring = (h: { runs: string[][] }) =>
+    h.runs
+      .map(unpinned)
+      .filter((args) => args[0] === "subscribe" || args[0] === "unsubscribe")
+      .map((args) => args.join(" "));
   const refused = (code: number): RunResult => ({ ...ok("", code) });
 
   test("a join line is an optional name and topic specs; the same topic twice keeps its last spec", () => {
@@ -1083,6 +1089,11 @@ describe("/mailbox: the join line, wired by the extension", () => {
   const NO_CHANNEL = "agent-mail: there is no channel +nope; agent-mail channel create makes one\n";
   const DOCTOR = "`agent-mail doctor pi` in a shell says what is wrong with the mailbox and the settings in agent-mail's own words, and writes nothing";
   const AGAIN = "run the same /mailbox line again: what is already done stays as it is";
+  /** How a channel is made by hand: the bare command makes it in agent-mail's usual mailbox, which need not be the session's. */
+  const BYHAND = (channel: string) =>
+    `\`agent-mail channel create ${channel} --purpose "TEXT"\` in a shell makes it in agent-mail's usual mailbox; if \`agent-mail doctor pi\` names another mailbox directory than \`agent-mail doctor\` does, this session reads that one, and \`--dir DIRECTORY\` goes before \`channel\``;
+  const NO_CHANNEL_NEXT = (channel: string) =>
+    `next: in a shell, \`agent-mail channels pi\` lists the channels that exist in this session's mailbox. If +${channel} is not among them, check its spelling, or make it: ${BYHAND(channel)}. Then ${AGAIN}.`;
   /**
    * The same mailbox, for the refusals: `answer` may refuse a step, with `saved` true when
    * agent-mail saved the change all the same; `pending` may answer for pending; INITIAL is what
@@ -1116,7 +1127,7 @@ describe("/mailbox: the join line, wired by the extension", () => {
       "why: agent-mail exited 1: there is no channel +nope",
       "done before it: dropped +old, +fleet, ++a",
       "not done: +nope, !+b",
-      `next: in a shell, \`agent-mail channels\` lists the channels that exist. If +nope is not among them, check its spelling, or make it with \`agent-mail channel create nope --purpose "TEXT"\`; then ${AGAIN}.`,
+      NO_CHANNEL_NEXT("nope"),
     ]);
     // The details under it are read after the failure: +a is there, +old is gone, +b never was.
     const details = lines.slice(5).join("\n");
@@ -1254,7 +1265,7 @@ describe("/mailbox: the join line, wired by the extension", () => {
       ],
       [said("agent-mail: pi already has 20 subscriptions; at most 20\n"), "why: agent-mail exited 1: pi already has 20 subscriptions, and agent-mail allows 20", "next: name fewer topics"],
       [said("agent-mail: the channel name 'a' is reserved\n"), "why: agent-mail exited 1: the channel name a is reserved", "next: choose another channel name"],
-      [said("agent-mail: +a is not a channel: it is not our directory holding .agent-mail-channel\n"), "why: agent-mail exited 1: the mailbox's +a is not a channel (a symlink, not this user's, or without its marker)", "next: `agent-mail doctor` in a shell names what is wrong with +a, and writes nothing."],
+      [said("agent-mail: +a is not a channel: it is not our directory holding .agent-mail-channel\n"), "why: agent-mail exited 1: the mailbox's +a is not a channel (a symlink, not this user's, or without its marker)", "next: `agent-mail doctor pi` in a shell names what is wrong with +a, and writes nothing."],
       [{ ...ok("", 0), code: null, spawnError: "ENOENT" }, "why: agent-mail could not run (ENOENT: the program is not there)", `next: /reload this Pi session, since a switch may have replaced the agent-mail program it runs; then ${AGAIN}.`],
       [{ ...ok("", 0), code: null, spawnError: "ELOOP" }, "why: agent-mail could not run (ELOOP)", "next: /reload this Pi session"],
       // Anything but an errno code in that place is not shown: an error's own text names the program's path.
@@ -1759,15 +1770,14 @@ describe("/mailbox: the join line, wired by the extension", () => {
     const reserved = new Set(options.reserved ?? []);
     let doctors = 0;
     const script = fullScript((raw) => {
-      // /mailbox gives agent-mail the session's mailbox directory with its questions and creations.
-      const args = raw[0] === "--dir" ? raw.slice(2) : raw;
+      const args = unpinned(raw);
       if (args[0] === "doctor") return options.doctor?.(++doctors) ?? DOCTOR_TEXT("/m");
       if (args.includes("--channel")) {
         const own = options.probe?.(args[args.indexOf("--channel") + 1] as string);
         if (own !== undefined) return own;
       }
       if (args.includes("--channel") && reserved.has(args[args.indexOf("--channel") + 1] as string)) {
-        return json({ v: 1, agent_mail: options.version ?? "2.6.0", name: "pi", error: "bad_setting", problem: "--channels is ['x']; the channel name 'x' is reserved" }, 1);
+        return json({ v: 1, agent_mail: options.version ?? "2.6.0", name: "pi", error: "bad_setting", problem: `--channels is ['${args[args.indexOf("--channel") + 1]}']; the channel name '${args[args.indexOf("--channel") + 1]}' is reserved` }, 1);
       }
       if ((args[0] === "subscribe" || (args[0] === "channel" && args[1] === "create")) && reserved.has(args[2] as string)) return said(`agent-mail: the channel name '${args[2]}' is reserved\n`);
       if (args[0] === "channel" && args[1] === "create") {
@@ -1796,10 +1806,11 @@ describe("/mailbox: the join line, wired by the extension", () => {
     });
     return { script, exists, purposes, subs };
   };
-  /** The creations that ran, without the --dir DIRECTORY each starts with. */
-  const creations = (h: { runs: string[][] }) => h.runs.filter((args) => args[0] === "--dir" && args[2] === "channel").map((args) => args.slice(2));
-  /** The directory each question and creation was given: every one must have one. */
-  const dirs = (h: { runs: string[][] }) => h.runs.filter((args) => args.includes("--channel") || args.includes("channel")).map((args) => (args[0] === "--dir" ? args[1] : "none"));
+  /** The creations that ran, without the --dir=DIRECTORY each starts with: one without it is shown as it ran, and fails the comparison. */
+  const creations = (h: { runs: string[][] }) => h.runs.filter((args) => args.includes("channel")).map((args) => (args[0]?.startsWith("--dir=") ? args.slice(1) : ["NO DIRECTORY", ...args]));
+  /** The directory each creation, subscribe and unsubscribe of a line was given; "none" for one that named none. */
+  const dirs = (h: { runs: string[][] }) =>
+    h.runs.filter((args) => ["channel", "subscribe", "unsubscribe"].some((word) => unpinned(args)[0] === word)).map((args) => (args[0]?.startsWith("--dir=") ? args[0].slice(6) : "none"));
   const CONFIRM = (channel: string, isDefault = false) => ({
     kind: "confirm",
     title: `Create the channel +${channel}?`,
@@ -1809,7 +1820,7 @@ describe("/mailbox: the join line, wired by the extension", () => {
       "Decline if the name is mistyped: nothing is created then, and no subscription is changed.",
   });
   const PURPOSE = (channel: string) => ({ kind: "input", title: `Purpose of +${channel}: one line, at most 200 characters. Empty, or Esc, creates nothing.`, message: "what the channel is for" });
-  const BY_HAND = (channel: string) => `A channel can also be made in a shell: \`agent-mail channel create ${channel} --purpose "TEXT"\`.`;
+  const BY_HAND = (channel: string) => `To make the channel yourself: ${BYHAND(channel)}.`;
   const CANCELLED = (channel: string, planned: string) => [
     "wired: nothing. No channel was created, and no subscription was changed.",
     `not wired: ${planned}`,
@@ -1827,11 +1838,14 @@ describe("/mailbox: the join line, wired by the extension", () => {
       // The purpose is one argument, as one line, and the creation comes before any subscription is touched.
       expect(creations(h)).toEqual([["channel", "create", "treasury-fleet", "--purpose=Treasury work: posts for the treasury sessions"]]);
       const order = h.runs
-        .map((args) => (args[0] === "--dir" ? args.slice(2) : args))
+        .map(unpinned)
         .filter((args) => ["channel", "subscribe", "unsubscribe"].includes(args[0] as string))
         .map((args) => args.slice(0, 3).join(" "));
-      // The mailbox directory was asked for before anything, after the dialogs and after the creation, and given with every question and the creation.
-      expect(h.runs.filter((args) => args[0] === "doctor")).toEqual([["doctor", "pi"], ["doctor", "pi"], ["doctor", "pi"]]);
+      // The mailbox directory was asked for once a channel proved missing, after the dialogs, after the creation and after the wiring,
+      // and was named to agent-mail with the creation and with every step of the line.
+      expect(h.runs.filter((args) => args[0] === "doctor")).toEqual([["doctor", "pi"], ["doctor", "pi"], ["doctor", "pi"], ["doctor", "pi"]]);
+      // The first question about the channel is asked of the mailbox the session reads by its settings, the second of that directory.
+      expect(h.runs.filter((args) => args.includes("--channel")).map((args) => args[0])).toEqual(["pending", "--dir=/m", "--dir=/m"]);
       expect(new Set(dirs(h))).toEqual(new Set(["/m"]));
       expect(order.map((run) => run.replace(/^(\w+) pi /, "$1 "))).toEqual(["channel create treasury-fleet", "unsubscribe old", "subscribe fleet", "subscribe treasury-fleet"]);
       expect(lines.slice(0, 2)).toEqual([
@@ -1889,7 +1903,7 @@ describe("/mailbox: the join line, wired by the extension", () => {
       "why: agent-mail exited 1: there is no channel +new",
       "done before it: dropped +old, +fleet",
       "not done: ++new",
-      `next: in a shell, \`agent-mail channels\` lists the channels that exist. If +new is not among them, check its spelling, or make it with \`agent-mail channel create new --purpose "TEXT"\`; then ${AGAIN}.`,
+      NO_CHANNEL_NEXT("new"),
     ]);
   });
 
@@ -1905,7 +1919,7 @@ describe("/mailbox: the join line, wired by the extension", () => {
       // No run pins the channel, so no member record names it.
       expect(h.runs.some((args) => args.includes("--channel"))).toBe(false);
       expect(lines.slice(0, 2)).toEqual(["agent-mail: subscribe +new failed; the wiring stopped there.", "why: agent-mail exited 1: there is no channel +new"]);
-      expect(lines[4]).toContain('make it with `agent-mail channel create new --purpose "TEXT"`');
+      expect(lines[4]).toBe(NO_CHANNEL_NEXT("new"));
       expect(w.exists.has("new")).toBe(false);
     }
   });
@@ -1970,6 +1984,8 @@ describe("/mailbox: the join line, wired by the extension", () => {
     expect(creations(h)).toEqual([]);
     expect(wiring(h)).toEqual(["unsubscribe pi old --session 4242", "subscribe pi fleet --no-wake --no-write --session 4242", "subscribe pi nix-config --wake --no-write --session 4242", "subscribe pi vulcan --no-wake --write --session 4242"]);
     expect(text.split("\n")[0]).toBe("agent-mail: pi joined: dropped +old, +fleet, ++nix-config, !+vulcan");
+    // Nothing but the question whether each exists was added: no directory is asked for, and none is named.
+    expect(h.runs.some((args) => args[0] === "doctor" || args[0]?.startsWith("--dir"))).toBe(false);
   });
 
   test("the default channel is asked about too when it is the one that is missing", async () => {
@@ -2058,7 +2074,7 @@ describe("/mailbox: the join line, wired by the extension", () => {
     await h.controller.start("tui");
     const lines = (await h.controller.mailbox("pi ++new", john(true, "a purpose").ask)).split("\n");
     expect(lines.slice(0, 2)).toEqual(["agent-mail: created +new, with the purpose: a purpose", "agent-mail: pi joined: dropped +old, +fleet, ++new"]);
-    expect(h.runs.filter((args) => args.includes("channel"))).toEqual([["--dir", OWN, "channel", "create", "new", "--purpose=a purpose"]]);
+    expect(h.runs.filter((args) => args.includes("channel"))).toEqual([[`--dir=${OWN}`, "channel", "create", "new", "--purpose=a purpose"]]);
     expect(new Set(dirs(h))).toEqual(new Set([OWN]));
     // The directory is an argument only: no notice shows it.
     expect(lines.join("\n")).not.toContain(OWN);
@@ -2088,9 +2104,9 @@ describe("/mailbox: the join line, wired by the extension", () => {
       () => ({ ...ok(""), code: null, spawnError: "ENOENT" }),
       // A report cut short in the middle of the mailbox line is not used.
       () => ({ ...ok("agent-mail doctor: 0 finding(s)\nmailbox /h/secret-text"), truncated: true }),
-      // Nor is a line that is not exactly agent-mail's, or a directory that is not an absolute path.
+      // Nor is a line that is not exactly agent-mail's.
       () => ok("agent-mail doctor: 0 finding(s)\nmailbox /h/secret-text: something else\npaused: no\n"),
-      () => ok("agent-mail doctor: 0 finding(s)\nmailbox secret-text: marked with .agent-mail-mailbox-v2\npaused: no\n"),
+      () => ok("agent-mail doctor: 0 finding(s)\nmailbox /h/secret\u0000-text: marked with .agent-mail-mailbox-v2\npaused: no\n"),
       () => {
         throw new Error("/h/secret-text");
       },
@@ -2103,14 +2119,15 @@ describe("/mailbox: the join line, wired by the extension", () => {
       const lines = (await h.controller.mailbox("pi ++new", j.ask)).split("\n");
       expect(j.dialogs).toEqual([]);
       expect(lines.slice(0, 4)).toEqual([
-        "agent-mail: whether +new exists was not asked: the mailbox directory this session reads could not be established. You were asked nothing.",
+        "agent-mail: +new does not exist, and /mailbox did not offer to create it: the mailbox directory this session reads could not be established, and a creation must name it to agent-mail. You were asked nothing.",
         "wired: nothing. No channel was created, and no subscription was changed.",
         "not wired: drop +old, +fleet, ++new",
         `next: ${DOCTOR}. Put that right, then ${AGAIN}.`,
       ]);
       expect(creations(h)).toEqual([]);
       expect(wiring(h)).toEqual([]);
-      expect(h.runs.some((args) => args.includes("--channel"))).toBe(false);
+      // No directory was named to agent-mail, since none was established.
+      expect(h.runs.some((args) => args[0]?.startsWith("--dir"))).toBe(false);
       expect(lines.join("\n")).not.toContain("secret-text");
     }
   });
@@ -2125,6 +2142,13 @@ describe("/mailbox: the join line, wired by the extension", () => {
       () => json(status({ agent_mail: "2.6.0", name: "another" })),
       () => json(status({ agent_mail: "2.6.0" })),
       () => ok("not JSON at all"),
+      // A bad setting that is not agent-mail's refusal of this channel's name, for this session, settles nothing either.
+      () => json({ v: 1, agent_mail: "2.6.0", name: "pi", error: "bad_setting", problem: "max_bytes in /h/secret-text is 'x'; it must be a whole number from 1000 to 24000" }, 1),
+      () => json({ v: 1, agent_mail: "2.6.0", name: "another", error: "bad_setting", problem: "--channels is ['there']; the channel name 'there' is reserved" }, 1),
+      () => json({ v: 1, agent_mail: "2.6.0", name: null, error: "bad_setting", problem: "--channels is ['there']; the channel name 'there' is reserved" }, 1),
+      () => json({ v: 1, agent_mail: "2.6.0", name: "pi", error: "bad_setting", problem: "--channels is ['other']; the channel name 'other' is reserved" }, 1),
+      () => json({ v: 1, agent_mail: "2.6.0", name: "pi", error: "bad_setting", problem: "--channels is ['there']; the channel name 'there' is reserved, and more" }, 1),
+      () => json({ v: 1, agent_mail: "2.6.0", name: "pi", error: "reserved_name", problem: "--channels is ['there']; the channel name 'there' is reserved" }, 1),
       () => {
         throw new Error("/h/secret-text");
       },
@@ -2149,15 +2173,77 @@ describe("/mailbox: the join line, wired by the extension", () => {
       expect(w.subs.has("old")).toBe(true);
       expect(lines.join("\n")).not.toContain("secret-text");
     }
-    // A pinned question refused as a bad setting counts as "agent-mail will not take the name" only when the plain question is answered.
-    const both = world({ probe: () => json({ v: 1, agent_mail: "2.6.0", name: "pi", error: "bad_setting", problem: "max_bytes in /h/c.json is 'x'; it must be a whole number" }, 1) });
-    const broken: Script = (args) => (args.includes("json") && args[0] === "--dir" ? json({ v: 1, agent_mail: "2.6.0", name: "pi", error: "bad_setting", problem: "max_bytes in /h/c.json is 'x'; it must be a whole number" }, 1) : both.script(args));
-    const h = harness(broken);
+    // The mailbox says by its settings that the channel is missing, and then gives no usable answer for the directory itself: John is not asked either.
+    let probes = 0;
+    const second = world({ probe: () => (++probes === 1 ? undefined : { ...ok(""), code: null, timedOut: true }) });
+    const h = harness(second.script);
     await h.controller.start("tui");
     const j = john();
     const text = await h.controller.mailbox("pi +new", j.ask);
     expect(j.dialogs).toEqual([]);
     expect(text.split("\n")[0]).toBe("agent-mail: whether +new exists could not be established: agent-mail gave no usable answer when it was asked. You were asked nothing.");
+    expect(wiring(h)).toEqual([]);
+  });
+
+  test("every step of a line that needed a creation names the directory John confirmed for, whatever the settings say by then", async () => {
+    // agent-mail's settings change after the last check before the wiring. The channel was made in /m, and the
+    // subscriptions are dropped and made in /m too: none is touched in the mailbox the session reads by then.
+    const w = world({ doctor: (call) => DOCTOR_TEXT(call >= 4 ? "/h/another" : "/m") });
+    const h = harness(w.script);
+    await h.controller.start("tui");
+    const lines = (await h.controller.mailbox("pi ++new", john(true, "p").ask)).split("\n");
+    expect(h.runs.filter((args) => ["channel", "subscribe", "unsubscribe"].includes(unpinned(args)[0] as string)).map((args) => args.slice(0, 4).join(" "))).toEqual([
+      "--dir=/m channel create new",
+      "--dir=/m unsubscribe pi old",
+      "--dir=/m subscribe pi fleet",
+      "--dir=/m subscribe pi new",
+    ]);
+    expect(lines.slice(0, 3)).toEqual([
+      "agent-mail: created +new, with the purpose: p",
+      "agent-mail: pi joined: dropped +old, +fleet, ++new",
+      "agent-mail: note: agent-mail's settings changed while the line was wired. It was wired in the mailbox directory this session read when the line was typed; the session reads another now, or the one it reads cannot be established. /mail and the details here show the one it reads now. Run the same /mailbox line again to wire that one.",
+    ]);
+    expect(lines.join("\n")).not.toContain("/h/another");
+    // What the notice lists as done was read back from that same directory.
+    expect(h.runs.filter((args) => unpinned(args).join(" ") === "pending pi --format json" && args[0] === "--dir=/m").length).toBeGreaterThan(0);
+
+    // Before agent-mail 2.6 a held lock hands the rest to the agent's own server, which wires where the session reads now:
+    // once that is another mailbox, nothing is handed over.
+    const held = world({ version: "2.5.0", doctor: (call) => DOCTOR_TEXT(call >= 4 ? "/h/another" : "/m") });
+    const locked: Script = (args) => (unpinned(args)[0] === "subscribe" ? HELD(812) : held.script(args));
+    const h2 = harness(locked);
+    h2.setOwn(() => true);
+    await h2.controller.start("tui");
+    const pending = h2.controller.mailbox("pi ++new", john(true, "p").ask);
+    for (let i = 0; i < 8; i++) await h2.advance(500);
+    const text = await pending;
+    expect(h2.wakes.length).toBe(0);
+    expect(text).toContain("agent-mail: subscribe +fleet failed; the wiring stopped there.");
+    expect(text).toContain("agent-mail: note: agent-mail's settings changed while the line was wired.");
+    expect(text).toContain("not done: +fleet, ++new");
+    expect(text).not.toContain("asked of the agent");
+  });
+
+  test("the directory is given as agent-mail names it, a relative one among them, as one argument that cannot be read as anything else", async () => {
+    for (const dir of ["rel-mailbox", "../up/mb", "-starts-with-a-dash", "with space: marked with .agent-mail-mailbox-v2", "~/Mailbox"]) {
+      const w = world({ doctor: () => DOCTOR_TEXT(dir) });
+      const h = harness(w.script);
+      await h.controller.start("tui");
+      const lines = (await h.controller.mailbox("pi +new", john(true, "p").ask)).split("\n");
+      expect(lines.slice(0, 2)).toEqual(["agent-mail: created +new, with the purpose: p", "agent-mail: pi joined: dropped +old, +fleet, +new"]);
+      expect(new Set(dirs(h))).toEqual(new Set([dir]));
+      expect(h.runs.filter((args) => args.includes("channel"))).toEqual([[`--dir=${dir}`, "channel", "create", "new", "--purpose=p"]]);
+    }
+    // A line whose channels all exist needs no directory: one that cannot be established, or is relative, changes nothing for it.
+    for (const doctor of [() => DOCTOR_TEXT("rel-mailbox"), () => ({ ...ok(""), code: null, timedOut: true })]) {
+      const w = world({ extra: ["there"], doctor });
+      const h = harness(w.script);
+      await h.controller.start("tui");
+      const j = john();
+      expect((await h.controller.mailbox("pi ++there", j.ask)).split("\n")[0]).toBe("agent-mail: pi joined: dropped +old, +fleet, ++there");
+      expect(j.dialogs).toEqual([]);
+      expect(h.runs.some((args) => args[0] === "doctor" || args[0]?.startsWith("--dir"))).toBe(false);
+    }
   });
 
   test("if the session reads another mailbox by the time the dialogs are answered, nothing is created, in either", async () => {
@@ -2192,7 +2278,7 @@ describe("/mailbox: the join line, wired by the extension", () => {
       "not wired: drop +old, +fleet, ++new",
       `next: ${AGAIN}.`,
     ]);
-    expect(h.runs.filter((args) => args.includes("channel"))).toEqual([["--dir", "/m", "channel", "create", "new", "--purpose=p"]]);
+    expect(h.runs.filter((args) => args.includes("channel"))).toEqual([["--dir=/m", "channel", "create", "new", "--purpose=p"]]);
     expect(wiring(h)).toEqual([]);
   });
 
@@ -2290,7 +2376,7 @@ describe("/mailbox: the join line, wired by the extension", () => {
 
   test("a subscribe that fails after a creation says what was created, with the rest of the notice as for any failed step", async () => {
     const w = world({ extra: ["there"] });
-    const script: Script = (args) => (args[0] === "subscribe" && args[2] === "there" ? said("agent-mail: pi already has 20 subscriptions; at most 20\n") : w.script(args));
+    const script: Script = (args) => (unpinned(args)[0] === "subscribe" && unpinned(args)[2] === "there" ? said("agent-mail: pi already has 20 subscriptions; at most 20\n") : w.script(args));
     const h = harness(script);
     await h.controller.start("tui");
     const lines = (await h.controller.mailbox("pi +new +there", john(true, "p").ask)).split("\n");

@@ -120,12 +120,15 @@ function unref<T extends { unref?: () => unknown }>(timer: T): T {
 
 /** What /mailbox adds where Pi has no dialog: that it creates no channel there, and how one is made by hand. */
 export function noDialogHint(args: string): string {
-  const topics = parseJoinLine(args)?.specs.map((spec) => spec.channel) ?? [];
+  const line = parseJoinLine(args);
+  const session = line?.name ?? "SESSION";
+  const topics = line?.specs.map((spec) => spec.channel) ?? [];
   const commands = (topics.length > 0 ? topics : ["NAME"]).map((channel) => `\`agent-mail channel create ${channel} --purpose "TEXT"\``).join(", ");
   return (
     "agent-mail: Pi has no dialog in this mode, so /mailbox asks nothing and creates no channel here. " +
-    `A channel that does not exist is made by hand, in a shell: ${commands} (\`agent-mail channels\` lists those that exist). ` +
-    "Then run the /mailbox line in an interactive Pi session."
+    `A channel that does not exist is made by hand, in a shell: ${commands}. ` +
+    `That makes it in agent-mail's usual mailbox: if \`agent-mail doctor ${session}\` names another mailbox directory than \`agent-mail doctor\` does, the session reads that one, and \`--dir DIRECTORY\` goes before \`channel\`. ` +
+    `\`agent-mail channels ${session}\` lists the channels that exist there. Then run the /mailbox line in an interactive Pi session.`
   );
 }
 

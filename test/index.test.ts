@@ -664,7 +664,7 @@ describe("/mailbox and a channel that does not exist, end to end", () => {
     // One argument, as typed: no shell read it, and agent-mail cannot take it for an option.
     expect(s.log()).toBe("--purpose=Treasury work; $(id) `id` --wake\n");
     // The question and the creation name the mailbox directory the session reads, as agent-mail's doctor gave it.
-    expect(s.dirs()).toBe("/m pending\n/m channel\n/m pending\n");
+    expect(s.dirs()).toBe("/m pending\n/m channel\n/m pending\n/m pending\n/m subscribe\n/m subscribe\n/m pending\n");
     expect(s.subs()).toBe("treasury-fleet\n");
     s.f.emit("session_shutdown", { reason: "quit" }, s.c.ctx);
     rmSync(s.dir, { recursive: true, force: true });
@@ -720,8 +720,9 @@ describe("/mailbox and a channel that does not exist, end to end", () => {
       expect(said).toContain(`agent-mail: /mailbox cannot wire this session now; nothing was changed\nagent-mail: inactive (Pi's ${mode} mode)\n`);
       expect(said).toContain(
         "agent-mail: Pi has no dialog in this mode, so /mailbox asks nothing and creates no channel here. A channel that does not exist is made by hand, in a shell: " +
-          '`agent-mail channel create treasury-fleet --purpose "TEXT"`, `agent-mail channel create other --purpose "TEXT"` (`agent-mail channels` lists those that exist). ' +
-          "Then run the /mailbox line in an interactive Pi session.\n",
+          '`agent-mail channel create treasury-fleet --purpose "TEXT"`, `agent-mail channel create other --purpose "TEXT"`. ' +
+          "That makes it in agent-mail's usual mailbox: if `agent-mail doctor pi` names another mailbox directory than `agent-mail doctor` does, the session reads that one, and `--dir DIRECTORY` goes before `channel`. " +
+          "`agent-mail channels pi` lists the channels that exist there. Then run the /mailbox line in an interactive Pi session.\n",
       );
       expect(readFileSync(join(dir, "channels"), "utf8")).toBe("");
       expect(existsSync(join(dir, "log"))).toBe(false);
@@ -729,7 +730,7 @@ describe("/mailbox and a channel that does not exist, end to end", () => {
       (globalThis as any)[Symbol.for("pi-agent-mail/process-slot")] = undefined;
       rmSync(dir, { recursive: true, force: true });
     }
-    expect(noDialogHint("not a join line")).toContain('`agent-mail channel create NAME --purpose "TEXT"`');
+    expect(noDialogHint("not a join line")).toContain('`agent-mail channel create NAME --purpose "TEXT"`. That makes it in agent-mail\'s usual mailbox: if `agent-mail doctor SESSION` names another');
   });
 
   test("a Pi without dialogs is never asked and creates nothing", async () => {

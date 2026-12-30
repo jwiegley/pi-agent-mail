@@ -115,11 +115,13 @@ named)
     # FAKE_CHANNELS, a file, only fleet and the channels named in it exist: `channel create`
     # adds one (and notes its purpose argument in FAKE_LOG), and `pending NAME --format json
     # --channel C` shows C pinned, and missing unless it exists.
-    # A leading --dir DIRECTORY, which /mailbox gives with its questions and creations, is noted in FAKE_DIRS.
-    if [ "$1" = --dir ]; then
-        if [ -n "$FAKE_DIRS" ]; then printf '%s %s\n' "$2" "$3" >>"$FAKE_DIRS"; fi
-        shift 2
-    fi
+    # A leading --dir=DIRECTORY, which /mailbox gives once a channel has to be created, is noted in FAKE_DIRS.
+    case "$1" in
+    --dir=*)
+        if [ -n "$FAKE_DIRS" ]; then printf '%s %s\n' "${1#--dir=}" "$2" >>"$FAKE_DIRS"; fi
+        shift
+        ;;
+    esac
     full() {
         more=
         if [ -n "$FAKE_SUBS" ] && [ -s "$FAKE_SUBS" ]; then

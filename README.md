@@ -74,17 +74,23 @@ whether a channel exists with a `pending` that pins it for one run, which writes
 while an older agent-mail would publish the pin as a subscription in the session's member record.
 With an older one nothing is asked and nothing is created, as before.
 
-The channel is made in the mailbox the session reads, and nowhere else. `agent-mail channel
-create` takes no session name, and agent-mail's settings can give one session a mailbox directory
-of its own, so the command first takes that directory from the mailbox line of `agent-mail doctor
-NAME` (which writes nothing) and hands it to agent-mail itself, as `--dir`, with every question
-and every creation; no notice shows it. The directory is established again once the dialogs are
-answered, which can take as long as John likes, and once more after the creations: if the session
-reads another mailbox by then, nothing more is created or wired, and the notice says so. When the
-directory cannot be established at all, or when agent-mail gives no usable answer to whether a
-channel exists (a timeout, an internal error, a refusal that is not about the name), the line
-stops before John is asked anything and before any subscription is changed: a failed question is
-never read as a missing channel.
+The channel is made, and the line wired, in the mailbox the session reads, and nowhere else.
+`agent-mail channel create` takes no session name and makes a channel in agent-mail's usual
+mailbox, while agent-mail's settings can give one session a mailbox directory of its own. So once
+a channel proves missing, the command takes the session's directory from the mailbox line of
+`agent-mail doctor NAME` (which writes nothing; a relative directory is used as agent-mail names
+it) and hands it to agent-mail itself, as one `--dir=DIRECTORY` argument: with the question asked
+once more of that directory, with every creation, and with every subscribe and unsubscribe of that
+line, whose result is read back from the same directory. No notice shows the directory. It is
+established again once the dialogs are answered, which can take as long as John likes, and after
+the creations: if the session reads another mailbox by then, nothing more is created or wired. If
+the settings change later still, while the line is wired, the steps keep to the mailbox John
+confirmed for, nothing is handed to the agent's own server, and the notice says that the session
+reads another mailbox now. When the directory cannot be established, or when agent-mail gives no
+plain answer to whether a channel exists (a timeout, an internal error, any refusal but its exact
+refusal of that channel's name for that session), the line stops before John is asked anything and
+before any subscription is changed: a failed question is never read as a missing channel. A line
+whose channels all exist asks for no directory and is wired as it always was.
 
 For each missing channel Pi opens two dialogs: a confirmation that
 names the channel (`Create the channel +a?`), and then a line for its purpose, which every session
@@ -106,9 +112,12 @@ command, typed by John, creates a channel: mail cannot, the agent's turns cannot
 own `subscribe` tool still creates none. Where Pi has no dialog, nothing is created. Print and
 JSON modes have no notice either, and the extension starts nothing there: `/mailbox` then writes
 to standard error that it asks nothing and creates no channel in this mode, and how each topic's
-channel is made in a shell, `agent-mail channel create NAME --purpose "TEXT"` (`agent-mail
-channels` lists those that exist). A Pi with notices but without dialogs wires the line as before,
-and the notice of a refused subscribe names the same command.
+channel is made in a shell. A Pi with notices but without dialogs wires the line as before, and
+the notice of a refused subscribe says the same. Every such instruction gives `agent-mail channel
+create NAME --purpose "TEXT"` and says where that makes the channel: in agent-mail's usual
+mailbox, so that when `agent-mail doctor SESSION` names another mailbox directory than `agent-mail
+doctor` does, `--dir DIRECTORY` goes before `channel`. `agent-mail channels SESSION` lists the
+channels that exist in the session's mailbox.
 
 NAME, when the session's agent-deck title gives a mailbox name, must be that name; nothing is
 changed otherwise, or when a word is not a topic spec. When the title gives none (a reserved

@@ -544,6 +544,21 @@ export function parseRefusal(stderr: string, name: string, channel: string): Ref
   return { kind: "unrecognized" };
 }
 
+/**
+ * True when TEXT, the answer to `pending NAME --format json --channel CHANNEL`, is agent-mail's
+ * refusal to take CHANNEL as a channel's name: exactly that refusal, for that session and that
+ * channel. Any other refusal, a bad setting of another kind among them, is not one.
+ */
+export function refusesChannelName(text: string, name: string, channel: string): boolean {
+  try {
+    const value = decode(text);
+    return value.error === "bad_setting" && value.name === name && value.problem === `--channels is ['${channel}']; the channel name '${channel}' is reserved`;
+  } catch (error) {
+    if (error instanceof Refused) return false;
+    throw error;
+  }
+}
+
 /** True when VERSION (agent-mail's "2.6.0") is at least MAJOR.MINOR. */
 export function versionAtLeast(version: string, major: number, minor: number): boolean {
   const match = /^(\d{1,4})\.(\d{1,4})\.\d{1,4}$/.exec(version);

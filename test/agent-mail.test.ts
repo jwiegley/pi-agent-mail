@@ -8,7 +8,7 @@ import { type ChildProcess, execFileSync, spawn, spawnSync } from "node:child_pr
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative as relativePath } from "node:path";
 
 import { parseRefusal, parseRingLine, parseStatus, parseTaken, versionAtLeast } from "../src/contract.ts";
 import { createAgentMailExtension } from "../src/index.ts";
@@ -517,7 +517,13 @@ describe.skipIf(!ASKS)("/mailbox creates a channel, for real", () => {
     expect(before.some((line) => line.endsWith(join("+made", ".agent-mail-channel")))).toBe(true);
     // The questions /mailbox asks, as it asks them: the mailbox directory, then each channel with that directory named.
     const dir = join(root, "mailbox");
-    for (const args of [["doctor", "maker"], ["--dir", dir, "pending", "maker", "--format", "json", "--channel", "never-made"], ["--dir", dir, "pending", "maker", "--format", "json", "--channel", "all"], ["--dir", dir, "pending", "maker", "--format", "json"]]) {
+    for (const args of [
+      ["pending", "maker", "--format", "json", "--channel", "never-made"],
+      ["doctor", "maker"],
+      [`--dir=${dir}`, "pending", "maker", "--format", "json", "--channel", "never-made"],
+      [`--dir=${dir}`, "pending", "maker", "--format", "json", "--channel", "all"],
+      [`--dir=${dir}`, "pending", "maker", "--format", "json"],
+    ]) {
       const asked = await runAgentMail(PROGRAM as string, args, { env: env() });
       expect(asked.spawnError).toBeNull();
       expect(asked.stdout.length).toBeGreaterThan(0);
@@ -530,7 +536,13 @@ describe.skipIf(!ASKS)("/mailbox creates a channel, for real", () => {
   });
 
   /** The extension in a stand-in for Pi on ENVIRONMENT, with John's ANSWERS to its dialogs; what /mailbox LINE said, and what it asked. */
-  async function joinAs(session: string, environment: NodeJS.ProcessEnv, line: string, answers: Array<boolean | string | undefined | (() => boolean | string | undefined)>) {
+  async function joinAs(
+    session: string,
+    environment: NodeJS.ProcessEnv,
+    line: string,
+    answers: Array<boolean | string | undefined | (() => boolean | string | undefined)>,
+    program: string = PROGRAM as string,
+  ) {
     const dialogs: string[] = [];
     const notices: string[] = [];
     const handlers = new Map<string, Array<(event: unknown, ctx: unknown) => unknown>>();
@@ -557,7 +569,7 @@ describe.skipIf(!ASKS)("/mailbox creates a channel, for real", () => {
     };
     const ui = { setStatus() {}, notify: (text: string) => notices.push(text), theme: { fg: (_color: string, text: string) => text }, confirm: async (title: string) => answer(title), input: async (title: string) => answer(title) };
     const ctx = { mode: "rpc", hasUI: true, sessionManager: { getLatestCustomEntry: () => undefined }, isIdle: () => true, ui };
-    createAgentMailExtension({ bin: PROGRAM as string, env: environment })(pi as any);
+    createAgentMailExtension({ bin: program, env: environment })(pi as any);
     const emit = (event: string, payload: unknown) => (handlers.get(event) ?? []).map((handler) => handler(payload, ctx));
     emit("session_start", { reason: "startup" });
     try {
@@ -606,6 +618,86 @@ describe.skipIf(!ASKS)("/mailbox creates a channel, for real", () => {
     expect(run(["--dir", own, "channels", "apart"])).toContain("+wanted (you, wake, write): made where the session reads;");
     // The notice names no directory.
     expect(said.lines.join("\n")).not.toContain(root);
+
+    // What the notices say of making a channel by hand, checked against the program: the bare command makes it in
+    // agent-mail's usual mailbox; `doctor NAME` and `doctor` name different directories for this session; and with
+    // --dir before `channel` the channel is made where the session reads, where `channels NAME` then lists it.
+    const mailboxLine = (args: string[]) => run(args).split("\n").find((entry) => entry.startsWith("mailbox ")) as string;
+    expect(mailboxLine(["doctor", "apart"])).not.toBe(mailboxLine(["doctor"]));
+    expect(mailboxLine(["doctor", "apart"])).toBe(`mailbox ${own}: marked with .agent-mail-mailbox-v2`);
+    run(["channel", "create", "by-hand-bare", "--purpose", "the bare command"]);
+    run(["--dir", own, "channel", "create", "by-hand-dir", "--purpose", "with the directory"]);
+    expect(channelsIn(shared)).toEqual(["+by-hand-bare", "+fleet", "+premise"]);
+    expect(channelsIn(own)).toEqual(["+by-hand-dir", "+fleet", "+wanted"]);
+    const listed = run(["channels", "apart"]);
+    expect(listed).toContain("+by-hand-dir: ");
+    expect(listed).not.toContain("+by-hand-bare");
+  }, 60_000);
+
+  test("settings that change once the wiring has begun: every step still goes to the mailbox the channel was made in, and the other is not touched", async () => {
+    // The config is rewritten at the first subscribe or unsubscribe of the line, after every check the extension
+    // makes before it wires. The channel was confirmed and made for mailbox A, so the steps go to A; the session's
+    // subscriptions in mailbox B, which it reads from then on, are neither dropped nor added to.
+    const a = join(root, "mailbox-a");
+    const b = join(root, "mailbox-b");
+    const config = join(root, "tmp", "switching.json");
+    const mark = join(root, "tmp", "switched");
+    writeFileSync(config, JSON.stringify({ dir: a }));
+    const switching: NodeJS.ProcessEnv = { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: join(root, "home"), TMPDIR: join(root, "tmp"), AGENT_MAIL_CONFIG: config, AGENT_MAIL_NAME: "switcher" };
+    const run = (args: string[]) => execFileSync(PROGRAM as string, args, { env: switching, encoding: "utf8" });
+    const channelsIn = (dir: string) => readdirSync(dir).filter((entry) => entry.startsWith("+")).sort();
+    const subscribedIn = (dir: string) => {
+      const status = parseStatus(run(["--dir", dir, "pending", "switcher", "--format", "json"]));
+      return status.kind === "ok" ? status.status.channels.map((c) => `${c.wake ? "++" : "+"}${c.name}`) : [status.kind];
+    };
+    for (const dir of [a, b]) {
+      run(["--dir", dir, "init"]);
+      run(["--dir", dir, "channel", "create", "fleet", "--purpose", "the default channel"]);
+      run(["--dir", dir, "channel", "create", "kept", "--purpose", "a subscription to keep or to drop"]);
+      run(["--dir", dir, "subscribe", "switcher", "kept", "--wake"]);
+    }
+    // A stand-in for the program that rewrites the config at the first subscribe or unsubscribe, then runs the program itself.
+    const wrapper = join(root, "tmp", "switching-agent-mail");
+    writeFileSync(
+      wrapper,
+      `#!/bin/sh\ncase " $* " in\n*" subscribe "* | *" unsubscribe "*)\n  if [ ! -e '${mark}' ]; then : >'${mark}'; printf '%s' '${JSON.stringify({ dir: b })}' >'${config}'; fi\n  ;;\nesac\nexec '${PROGRAM}' "$@"\n`,
+    );
+    chmodSync(wrapper, 0o755);
+
+    const said = await joinAs("switcher", switching, "switcher ++wanted", [true, "made for mailbox a"], wrapper);
+    expect(existsSync(mark)).toBe(true);
+    expect(said.lines.slice(0, 2)).toEqual(["agent-mail: created +wanted, with the purpose: made for mailbox a", "agent-mail: switcher joined: dropped +kept, +fleet, ++wanted"]);
+    expect(said.lines[2]).toContain("agent-mail: note: agent-mail's settings changed while the line was wired.");
+    // Mailbox A: the channel, and the line's subscriptions. Mailbox B: no channel, and its subscription as it was.
+    expect(channelsIn(a)).toEqual(["+fleet", "+kept", "+wanted"]);
+    expect(channelsIn(b)).toEqual(["+fleet", "+kept"]);
+    expect(subscribedIn(a)).toEqual(["+fleet", "++wanted"]);
+    expect(subscribedIn(b)).toEqual(["++kept"]);
+    expect(said.lines.join("\n")).not.toContain(root);
+  }, 60_000);
+
+  test("a mailbox directory that the settings give as a relative path: existing channels are wired as before, and a missing one is created there", async () => {
+    // agent-mail accepts a relative directory, and its doctor names it as given. Every run of the extension has this
+    // process's working directory, so the path is given relative to it.
+    const mailbox = join(root, "relative-mailbox");
+    const relative = relativePath(process.cwd(), mailbox);
+    expect(relative.startsWith("/")).toBe(false);
+    const config = join(root, "tmp", "relative.json");
+    writeFileSync(config, JSON.stringify({ dir: relative }));
+    const rel: NodeJS.ProcessEnv = { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: join(root, "home"), TMPDIR: join(root, "tmp"), AGENT_MAIL_CONFIG: config, AGENT_MAIL_NAME: "relative" };
+    const run = (args: string[]) => execFileSync(PROGRAM as string, args, { env: rel, encoding: "utf8" });
+    run(["init"]);
+    run(["channel", "create", "fleet", "--purpose", "the default channel"]);
+    run(["channel", "create", "standing", "--purpose", "a channel that exists"]);
+    expect(run(["doctor", "relative"]).split("\n")[1]).toBe(`mailbox ${relative}: marked with .agent-mail-mailbox-v2`);
+    // Existing channels: no dialog, wired as before.
+    const wired = await joinAs("relative", rel, "relative ++standing", []);
+    expect(wired.dialogs).toEqual([]);
+    expect(wired.lines[0]).toBe("agent-mail: relative joined: +fleet, ++standing");
+    // A missing one: created in that mailbox, and wired.
+    const made = await joinAs("relative", rel, "relative ++standing !+made-here", [true, "made in the relative mailbox"]);
+    expect(made.lines.slice(0, 2)).toEqual(["agent-mail: created +made-here, with the purpose: made in the relative mailbox", "agent-mail: relative joined: +fleet, ++standing, !+made-here"]);
+    expect(readdirSync(mailbox).filter((entry) => entry.startsWith("+")).sort()).toEqual(["+fleet", "+made-here", "+standing"]);
   }, 60_000);
 
   test("settings that change while a dialog is open: nothing is created, in the old mailbox or in the new one", async () => {
