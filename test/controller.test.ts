@@ -1061,12 +1061,12 @@ describe("/mailbox: the join line, wired by the extension", () => {
     h.setIdle(false);
     let pending = h.controller.mailbox("pi +a");
     for (let i = 0; i < 8; i++) await h.advance(500);
-    expect(await pending).toContain("agent-mail: unsubscribe +old failed; the wiring stopped there.\nwhy: agent-mail exited 4: it gave no reason\nnot done yet: drop +old, +fleet, +a. Pi is busy, so the agent was not asked to finish them through");
+    expect(await pending).toContain("agent-mail: unsubscribe +old failed; the wiring stopped there.\nwhy: agent-mail exited 4: it gave no reason\ncalls not made: drop +old, +fleet, +a. Pi is busy, so the agent was not asked to make them through");
     h.setIdle(true);
     h.setTools(["read", "bash"]);
     pending = h.controller.mailbox("pi +a");
     for (let i = 0; i < 8; i++) await h.advance(500);
-    expect(await pending).toContain("not done yet: drop +old, +fleet, +a. No agent-mail tool is in reach to ask this session's own agent-mail server");
+    expect(await pending).toContain("calls not made: drop +old, +fleet, +a. No agent-mail tool is in reach to ask this session's own agent-mail server");
     expect(h.wakes.length).toBe(0);
   });
 
@@ -1340,12 +1340,15 @@ describe("/mailbox: the join line, wired by the extension", () => {
     // Every notice starts with the operation that failed, why, and what the mailbox has of the steps before it.
     const HEAD = (why: string) => ["agent-mail: subscribe +a failed; the wiring stopped there.", `why: agent-mail exited 4: ${why}`, "done before it: dropped +old, +fleet"];
     const MINE = HEAD("process 812 on hera holds pi's reader lock; this Pi started that process");
+    // Neither of the two steps that are left is in the mailbox yet.
+    const OPEN = "not in effect yet: +a, !+b";
 
     // The holder descends from this Pi: it is the session's own server, and the notice says so.
     const own = await join((h) => h.setOwn(() => true));
     expect(own.text.split("\n")).toEqual([
       ...MINE,
       `asked of the agent: +a, !+b (2 calls, through ${OWN}); its answer says what each call did, and /mail shows the result.`,
+      OPEN,
       LETS_GO,
     ]);
     expect(own.h.wakes.length).toBe(1);
@@ -1354,13 +1357,13 @@ describe("/mailbox: the join line, wired by the extension", () => {
       h.setOwn(() => true);
       h.setIdle(false);
     });
-    expect(busy.text.split("\n")).toEqual([...MINE, `not done yet: +a, !+b. Pi is busy, so the agent was not asked to finish them through ${OWN}; run /mailbox again when the agent has settled.`, LETS_GO]);
+    expect(busy.text.split("\n")).toEqual([...MINE, `calls not made: +a, !+b. Pi is busy, so the agent was not asked to make them through ${OWN}; run /mailbox again when the agent has settled.`, OPEN, LETS_GO]);
     expect(busy.h.wakes.length).toBe(0);
     const toolless = await join((h) => {
       h.setOwn(() => true);
       h.setTools(["read", "bash"]);
     });
-    expect(toolless.text.split("\n").slice(0, 5)).toEqual([...MINE, `not done yet: +a, !+b. No agent-mail tool is in reach to ask ${OWN}; try /mailbox again in a few minutes.`, LETS_GO]);
+    expect(toolless.text.split("\n").slice(0, 6)).toEqual([...MINE, `calls not made: +a, !+b. No agent-mail tool is in reach to ask ${OWN} to make them; try /mailbox again in a few minutes.`, OPEN, LETS_GO]);
 
     // The holder does not descend from this Pi: it is another reader, which no call of the agent's can pass. Nothing is asked.
     const other = await join((h) => h.setOwn(() => false));
@@ -1376,6 +1379,7 @@ describe("/mailbox: the join line, wired by the extension", () => {
     expect(unknown.text.split("\n")).toEqual([
       ...HEAD("process 812 on hera holds pi's reader lock"),
       `asked of the agent: +a, !+b (2 calls, through ${LIKELY}); its answer says what each call did, and /mail shows the result.`,
+      OPEN,
       SHOWN,
     ]);
     expect(unknown.h.wakes[0].text).toContain("A process holds this session's mailbox lock, most likely its own agent-mail server, so finish the wiring through it.");
@@ -1384,7 +1388,8 @@ describe("/mailbox: the join line, wired by the extension", () => {
     const unnamed = await join((h) => h.setIdle(false), refused(4));
     expect(unnamed.text.split("\n")).toEqual([
       ...HEAD("it gave no reason"),
-      `not done yet: +a, !+b. Pi is busy, so the agent was not asked to finish them through ${LIKELY}; run /mailbox again when the agent has settled.`,
+      `calls not made: +a, !+b. Pi is busy, so the agent was not asked to make them through ${LIKELY}; run /mailbox again when the agent has settled.`,
+      OPEN,
       "if /mailbox keeps answering this, another reader of pi may hold the lock (an `agent-mail read` or `watch` in a shell, or a second session with this name): stop that one, then run the same /mailbox line again.",
     ]);
 
@@ -1508,16 +1513,103 @@ describe("/mailbox: the join line, wired by the extension", () => {
     for (let i = 0; i < 8; i++) await h.advance(500);
     const text = await pending;
     // The mailbox already shows ++fleet and +kept as the line asks; both are asked of the agent all the same.
-    expect(text.split("\n").slice(0, 4)).toEqual([
+    expect(text.split("\n").slice(0, 6)).toEqual([
       "agent-mail: subscribe +fleet failed; the wiring stopped there.",
       "why: agent-mail exited 4: process 812 on hera holds pi's reader lock; this Pi started that process",
       "done before it: dropped +old",
       "asked of the agent: ++fleet, +kept, +a (3 calls, through this session's own agent-mail server, which holds the lock); its answer says what each call did, and /mail shows the result.",
+      // The calls are one thing and what the mailbox has another: the notice says both.
+      "in effect already, as the mailbox shows: ++fleet, +kept",
+      "not in effect yet: +a",
     ]);
     expect(h.wakes.length).toBe(1);
     expect(h.wakes[0].text).toContain(
       '1. subscribe {"channel": "fleet", "wake": true, "write": false}; 2. subscribe {"channel": "kept", "wake": false, "write": false}; 3. subscribe {"channel": "a", "wake": false, "write": false}.',
     );
+  });
+
+  test("before agent-mail 2.6, a hand-over that cannot be made tells the calls not made from the subscriptions already in effect", async () => {
+    // John's own case on agent-mail 2.5: the session has +fleet, quiet, and the line asks for one more topic.
+    const QUIET: Sub[] = [{ name: "fleet", unread: 0, wake: false, write: false, pinned: false, missing: false }];
+    const LIKELY = "this session's own agent-mail server, which most likely holds the lock, though that was not confirmed";
+    const join = async (prepare: (h: ReturnType<typeof harness>) => void, pending: () => RunResult | undefined = () => undefined) => {
+      const h = harness(keeping((args) => (args[0] === "subscribe" ? { result: refused(4) } : undefined), "2.5.0", pending, QUIET));
+      await h.controller.start("tui");
+      prepare(h);
+      const answer = h.controller.mailbox("pi +treasury-fleet");
+      for (let i = 0; i < 8; i++) await h.advance(500);
+      return { h, lines: (await answer).split("\n") };
+    };
+    const HEAD = ["agent-mail: subscribe +fleet failed; the wiring stopped there.", "why: agent-mail exited 4: it gave no reason"];
+    const busy = await join((h) => h.setIdle(false));
+    expect(busy.lines.slice(0, 5)).toEqual([
+      ...HEAD,
+      `calls not made: +fleet, +treasury-fleet. Pi is busy, so the agent was not asked to make them through ${LIKELY}; run /mailbox again when the agent has settled.`,
+      "in effect already, as the mailbox shows: +fleet",
+      "not in effect yet: +treasury-fleet",
+    ]);
+    expect(busy.lines.join("\n")).not.toContain("not done");
+    // With no mail tool in reach the details follow, and they agree with the line above them about +fleet.
+    const toolless = await join((h) => h.setTools(["read", "bash"]));
+    expect(toolless.lines.slice(0, 5)).toEqual([
+      ...HEAD,
+      `calls not made: +fleet, +treasury-fleet. No agent-mail tool is in reach to ask ${LIKELY} to make them; try /mailbox again in a few minutes.`,
+      "in effect already, as the mailbox shows: +fleet",
+      "not in effect yet: +treasury-fleet",
+    ]);
+    expect(toolless.lines.join("\n")).toContain("+fleet: 0 waiting (quiet)");
+    expect(toolless.lines.join("\n")).not.toContain("+treasury-fleet: ");
+    // The agent is asked: the same two lines stand under what was asked.
+    const asked = await join(() => {});
+    expect(asked.lines.slice(2, 5)).toEqual([
+      `asked of the agent: +fleet, +treasury-fleet (2 calls, through ${LIKELY}); its answer says what each call did, and /mail shows the result.`,
+      "in effect already, as the mailbox shows: +fleet",
+      "not in effect yet: +treasury-fleet",
+    ]);
+    expect(asked.h.wakes.length).toBe(1);
+    // When the mailbox cannot be read afterwards, nothing is said to be in effect or not.
+    let failing = false;
+    const blind = await join(
+      (h) => {
+        h.setIdle(false);
+        failing = true;
+      },
+      () => (failing ? { ...ok(""), code: null, timedOut: true } : undefined),
+    );
+    expect(blind.lines[3]).toBe("not checked: agent-mail did not answer afterwards, so which of these are in effect already is not known; /mail shows the subscriptions once it answers.");
+    expect(blind.lines.join("\n")).not.toContain("in effect already, as");
+    expect(blind.lines.join("\n")).not.toContain("not in effect yet");
+  });
+
+  test("a join whose steps were all accepted is a join, even when the check for waiting mail fails afterwards", async () => {
+    const QUIET: Sub[] = [{ name: "fleet", unread: 0, wake: false, write: false, pinned: false, missing: false }];
+    // Before agent-mail 2.6 the check asks for the ring line, and that run throws.
+    let armed = false;
+    const mailbox = keeping(() => undefined, "2.5.0", undefined, QUIET);
+    const old = harness((args) => {
+      if (armed && args.includes("context")) throw Object.assign(new Error("spawn /h/secret-text/bin/agent-mail EMFILE"), { code: "EMFILE" });
+      return mailbox(args);
+    });
+    await old.controller.start("tui");
+    armed = true;
+    const text = await old.controller.mailbox("pi +treasury-fleet");
+    expect(text.split("\n")).toEqual([
+      "agent-mail: pi joined: +fleet, +treasury-fleet",
+      "agent-mail: the topics are wired, but the check for mail that already waits failed: an internal error of this extension (Error, EMFILE). /mail check tries it again.",
+    ]);
+    expect(wiring(old)).toEqual(["subscribe pi fleet --no-wake --no-write", "subscribe pi treasury-fleet --no-wake --no-write"]);
+    // With agent-mail 2.6 the check reads the mail itself, and here that read throws.
+    const native = harness(keeping(() => undefined, "2.6.0", undefined, QUIET));
+    native.setReader(() => {
+      throw new Error("/h/secret-text");
+    });
+    await native.controller.start("tui");
+    const lines = (await native.controller.mailbox("pi +treasury-fleet")).split("\n");
+    expect(lines[0]).toBe("agent-mail: pi joined: +fleet, +treasury-fleet");
+    for (const said of [text, lines.join("\n")]) {
+      expect(said).not.toContain("failed; the wiring stopped there");
+      expect(said).not.toContain("secret-text");
+    }
   });
 
   test("no words of agent-mail's JSON answers reach /mail or /mailbox either: a settings value in a refusal stays out", async () => {

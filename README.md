@@ -56,7 +56,10 @@ step whose run throws is reported like any failed step, with the step, what was 
 do. Before agent-mail 2.6, every step that is left goes to the agent, the ones the mailbox already
 shows among them: a subscribe is what records a subscription, whatever a pin shows meanwhile. For
 `/mailbox NAME`, a reader lock file that cannot be opened is not a name in use: the notice names
-the runtime directory and asks for no other name. Running the same line again is always safe: what
+the runtime directory and asks for no other name. Once every step was accepted the line has
+joined, and a check for waiting mail that fails afterwards is reported as that, never as a failed
+step. When a hand-over to the agent cannot be made, the notice lists the calls not made, and apart
+from them which of those subscriptions the mailbox already shows and which it does not. Running the same line again is always safe: what
 is already wired stays as it is. The commonest
 refusal is a channel that does not exist: a channel is made once, by hand, with
 `agent-mail channel create NAME --purpose "TEXT"`, and `agent-mail channels` lists those that
