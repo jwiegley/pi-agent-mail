@@ -96,7 +96,7 @@ async function until(what: () => boolean, ms = 5_000) {
 
 const saved = { ...process.env };
 afterEach(() => {
-  for (const key of ["FAKE_MODE", "FAKE_JSON", "FAKE_MAIL", "FAKE_BODY", "FAKE_LOG", "FAKE_RING", "FAKE_NAMES", "FAKE_SUBS", "FAKE_CHANNELS", "AGENT_MAIL_NAME"]) {
+  for (const key of ["FAKE_MODE", "FAKE_JSON", "FAKE_MAIL", "FAKE_BODY", "FAKE_LOG", "FAKE_RING", "FAKE_NAMES", "FAKE_SUBS", "FAKE_CHANNELS", "FAKE_DIRS", "AGENT_MAIL_NAME"]) {
     if (saved[key] === undefined) delete process.env[key];
     else process.env[key] = saved[key];
   }
@@ -624,6 +624,7 @@ describe("/mailbox and a channel that does not exist, end to end", () => {
     process.env.FAKE_SUBS = join(dir, "subs");
     process.env.FAKE_CHANNELS = join(dir, "channels");
     process.env.FAKE_LOG = join(dir, "log");
+    process.env.FAKE_DIRS = join(dir, "dirs");
     writeFileSync(process.env.FAKE_CHANNELS, "");
     const f = fakePi();
     createAgentMailExtension({ bin: FAKE, env: process.env })(f.pi as any);
@@ -637,7 +638,7 @@ describe("/mailbox and a channel that does not exist, end to end", () => {
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
     const read = (file: string) => (existsSync(file) ? readFileSync(file, "utf8") : "");
-    return { f, c, dir, channels: () => read(join(dir, "channels")), log: () => read(join(dir, "log")), subs: () => read(join(dir, "subs")) };
+    return { f, c, dir, channels: () => read(join(dir, "channels")), log: () => read(join(dir, "log")), subs: () => read(join(dir, "subs")), dirs: () => read(join(dir, "dirs")) };
   }
 
   test("the command asks through the session's own dialogs, creates the channel with the typed purpose, and wires it", async () => {
@@ -662,6 +663,8 @@ describe("/mailbox and a channel that does not exist, end to end", () => {
     expect(s.channels()).toBe("treasury-fleet\n");
     // One argument, as typed: no shell read it, and agent-mail cannot take it for an option.
     expect(s.log()).toBe("--purpose=Treasury work; $(id) `id` --wake\n");
+    // The question and the creation name the mailbox directory the session reads, as agent-mail's doctor gave it.
+    expect(s.dirs()).toBe("/m pending\n/m channel\n/m pending\n");
     expect(s.subs()).toBe("treasury-fleet\n");
     s.f.emit("session_shutdown", { reason: "quit" }, s.c.ctx);
     rmSync(s.dir, { recursive: true, force: true });

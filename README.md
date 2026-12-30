@@ -72,12 +72,21 @@ A topic whose channel does not exist is created by `/mailbox`, but only after Jo
 session he typed the line in, and only with agent-mail 2.5.0 or later: the command asks agent-mail
 whether a channel exists with a `pending` that pins it for one run, which writes nothing there,
 while an older agent-mail would publish the pin as a subscription in the session's member record.
-With an older one nothing is asked and nothing is created, as before. Nor is anything asked or
-created unless the creation would land in the mailbox the session reads: `agent-mail channel
+With an older one nothing is asked and nothing is created, as before.
+
+The channel is made in the mailbox the session reads, and nowhere else. `agent-mail channel
 create` takes no session name, and agent-mail's settings can give one session a mailbox directory
-of its own, so the command first compares the mailbox line of `agent-mail doctor NAME` with that of
-`agent-mail doctor` (both write nothing, and their text is never shown). When they differ, or
-cannot be compared, the notice says so and names the by-hand command with `--dir`. For each missing channel Pi opens two dialogs: a confirmation that
+of its own, so the command first takes that directory from the mailbox line of `agent-mail doctor
+NAME` (which writes nothing) and hands it to agent-mail itself, as `--dir`, with every question
+and every creation; no notice shows it. The directory is established again once the dialogs are
+answered, which can take as long as John likes, and once more after the creations: if the session
+reads another mailbox by then, nothing more is created or wired, and the notice says so. When the
+directory cannot be established at all, or when agent-mail gives no usable answer to whether a
+channel exists (a timeout, an internal error, a refusal that is not about the name), the line
+stops before John is asked anything and before any subscription is changed: a failed question is
+never read as a missing channel.
+
+For each missing channel Pi opens two dialogs: a confirmation that
 names the channel (`Create the channel +a?`), and then a line for its purpose, which every session
 sees in `agent-mail channels` (one line, at most 200 characters). All the dialogs come before
 anything is created. Declining, dismissing a dialog, or giving an empty or too long purpose cancels

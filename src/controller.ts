@@ -1410,95 +1410,133 @@ export class Controller {
   }
 
   /**
-   * Whether the mailbox has the channel CHANNEL, as NAME's session reads it: asked with a
-   * `pending` that pins the channel for that one run, which writes nothing with agent-mail 2.5
-   * or later (the caller asks only then: an older one would publish the pin in the session's
-   * member record). "refused" when agent-mail answers with a refusal, which it does for a name
-   * that cannot be a channel's (a reserved one); "unknown" when it gives no usable answer.
+   * The mailbox directory that NAME's session reads, from the mailbox line of `agent-mail doctor
+   * NAME`, which writes nothing; null when it cannot be told (an unreadable or unmarked
+   * mailbox, a report that does not hold the line whole). agent-mail's settings can give one
+   * session a directory of its own, and `channel create` takes no session name, so /mailbox
+   * hands this directory to agent-mail itself, as --dir, with every question and every
+   * creation. It is an argument only: no notice shows it.
    */
-  private async channelState(name: string, channel: string): Promise<"there" | "missing" | "refused" | "unknown"> {
-    const result = await this.deps.run(["pending", name, "--format", "json", "--channel", channel]);
-    const parsed = result.spawnError || result.timedOut || result.truncated ? null : parseStatus(result.stdout);
-    if (parsed?.kind === "error") return "refused";
-    if (parsed?.kind !== "ok" || result.code !== 0 || parsed.status.name !== name) return "unknown";
-    const found = parsed.status.channels.find((one) => one.name === channel);
-    return found === undefined ? "unknown" : found.missing ? "missing" : "there";
+  private async mailboxDir(name: string): Promise<string | null> {
+    let result: RunResult;
+    try {
+      result = await this.deps.run(["doctor", name]);
+    } catch (error) {
+      this.fail(error);
+      return null;
+    }
+    if (result.spawnError || result.timedOut || result.aborted) return null;
+    // The line is the report's second; a long report that was cut short still holds it whole.
+    const lines = result.stdout.split("\n");
+    const at = lines.findIndex((line) => line.startsWith("mailbox "));
+    if (at < 0 || at >= lines.length - 1) return null;
+    const dir = /^mailbox (\/.*): (?:~\/Mailbox, which needs no marker|marked with \.agent-mail-mailbox-v2)$/.exec(lines[at] as string)?.[1];
+    return dir === undefined || dir.length > 4_096 || /\p{C}/u.test(dir) ? null : dir;
   }
 
   /**
-   * Whether `agent-mail channel create`, which takes no session name, would make a channel in
-   * the mailbox that NAME's session reads. agent-mail's settings can give one session a mailbox
-   * directory of its own; a creation would then land in another mailbox, and a channel cannot
-   * be removed. So the mailbox line of `agent-mail doctor NAME` is compared with that of
-   * `agent-mail doctor`: "same" only when both name one directory. doctor writes nothing, and
-   * its text is compared here and never shown.
+   * Whether the mailbox DIR has the channel CHANNEL: asked with a `pending` for NAME that pins
+   * the channel for that one run, which writes nothing with agent-mail 2.5 or later (the caller
+   * asks only then: an older one would publish the pin in the session's member record).
+   *
+   * "refused" only when it is established that agent-mail will not take CHANNEL as a channel's
+   * name: the pinned question is refused as a bad setting while the same question without the
+   * pin is answered. Every other failure is "unknown" (a timeout, an internal error, any other
+   * refusal), and is never read as a missing channel. Never rejects.
    */
-  private async createsWhereRead(name: string): Promise<"same" | "other" | "unknown"> {
-    const mailboxLine = (result: RunResult): string | null => {
-      if (result.spawnError || result.timedOut || result.aborted) return null;
-      // The line is the report's second; a long report that was cut short still holds it whole.
-      const lines = result.stdout.split("\n");
-      const at = lines.findIndex((line) => line.startsWith("mailbox "));
-      return at >= 0 && at < lines.length - 1 ? (lines[at] as string) : null;
+  private async channelState(dir: string, name: string, channel: string): Promise<"there" | "missing" | "refused" | "unknown"> {
+    const ask = async (pin: readonly string[]) => {
+      const result = await this.deps.run(["--dir", dir, "pending", name, "--format", "json", ...pin]);
+      return result.spawnError || result.timedOut || result.truncated || result.aborted ? null : { code: result.code, parsed: parseStatus(result.stdout) };
     };
-    let mine: string | null = null;
-    let plain: string | null = null;
     try {
-      [mine, plain] = (await Promise.all([this.deps.run(["doctor", name]), this.deps.run(["doctor"])])).map(mailboxLine) as [string | null, string | null];
+      const pinned = await ask(["--channel", channel]);
+      if (pinned === null) return "unknown";
+      if (pinned.parsed.kind === "ok") {
+        if (pinned.code !== 0 || pinned.parsed.status.name !== name) return "unknown";
+        const found = pinned.parsed.status.channels.find((one) => one.name === channel);
+        return found === undefined ? "unknown" : found.missing ? "missing" : "there";
+      }
+      if (pinned.parsed.kind !== "error" || pinned.parsed.error !== "bad_setting") return "unknown";
+      const plain = await ask([]);
+      return plain !== null && plain.parsed.kind === "ok" && plain.code === 0 && plain.parsed.status.name === name ? "refused" : "unknown";
     } catch (error) {
       this.fail(error);
+      return "unknown";
     }
-    if (mine === null || plain === null) return "unknown";
-    return mine === plain ? "same" : "other";
   }
 
   /**
    * Before a /mailbox line is wired: create the channels among CHANNELS that do not exist, each
-   * only after John confirmed it and typed its purpose in dialogs of ASK. Every dialog comes
-   * first and every answer is checked, so that nothing is created while a question is open or
-   * an answer is no good; then each channel is created with `agent-mail channel create` and
-   * read back. A channel cannot be removed again, so the first answer that is not a plain yes
-   * with a usable purpose cancels the whole line: nothing is created and no subscription is
-   * changed (a line wired without the topic John declined would drop the subscriptions it does
-   * not name, the one he meant to type among them).
+   * only after John confirmed it and typed its purpose in dialogs of ASK.
+   *
+   * The session's mailbox directory is established first (mailboxDir), and agent-mail is given
+   * it with every question and every creation, so that a channel is made where this session
+   * reads and nowhere else, whatever its settings say by then. Whether each channel exists is
+   * asked next; an answer that settles nothing stops the line before anything is asked of John
+   * or changed. Every dialog comes before any creation, and every answer is checked. A channel
+   * cannot be removed again, so the first answer that is not a plain yes with a usable purpose
+   * cancels the whole line: nothing is created and no subscription is changed (a line wired
+   * without the topic John declined would drop the subscriptions it does not name, the one he
+   * meant to type among them). The directory is established again before the first creation
+   * and after the last, and the line stops if the session reads another by then. Each creation
+   * is read back.
    *
    * Answers the lines that say what was created, to stand before the line's own notice, or,
-   * when the line is cancelled or agent-mail refuses a creation, the whole notice as one
-   * string. NOTE is what that notice starts with, and PLANNED the steps of the line, which it
-   * lists as not done. Never rejects.
+   * when the line stops here, the whole notice as one string. NOTE is what that notice starts
+   * with, and PLANNED the steps of the line, which it lists as not wired. Never rejects.
    */
   private async createMissing(name: string, status: MailStatus, channels: readonly string[], ask: Asker, note: readonly string[], planned: string): Promise<string | string[]> {
-    const missing: string[] = [];
-    for (const channel of channels) {
-      const known = status.channels.find((one) => one.name === channel);
-      const state = known !== undefined && !known.missing ? "there" : await this.channelState(name, channel);
-      if (this.stopped) return "agent-mail: stopped";
-      // A name agent-mail refuses to look at is asked about as a missing one is: the creation
-      // then fails with agent-mail's own reason, before any subscription is touched.
-      if (state === "missing" || state === "refused") missing.push(channel);
-    }
-    if (missing.length === 0) return [];
     const plus = (list: readonly string[]): string => list.map((channel) => `+${channel}`).join(", ");
     const byHand = (channel: string): string => `A channel can also be made in a shell: \`agent-mail channel create ${channel} --purpose "TEXT"\`.`;
-
-    // Nothing is asked, and nothing created, unless the creation would land in the mailbox this session reads.
-    const where = await this.createsWhereRead(name);
-    if (this.stopped) return "agent-mail: stopped";
-    if (where !== "same") {
-      const why =
-        where === "other"
-          ? `agent-mail's settings give ${name} a mailbox directory of its own, and \`agent-mail channel create\` takes no session name, so it would make the channel in another mailbox`
-          : "it could not be established that agent-mail would make the channel in the mailbox this session reads";
-      return [
+    const doctor = `\`agent-mail doctor ${name}\` in a shell says what is wrong with the mailbox and the settings in agent-mail's own words, and writes nothing`;
+    /** The notice of a line that stops here with no subscription changed. */
+    const stopped = (lines: readonly string[], created: readonly string[], next: string, noneCreated = created.length === 0): string =>
+      [
         ...note,
-        `agent-mail: ${plus(missing)} ${missing.length === 1 ? "does" : "do"} not exist, and /mailbox does not create ${missing.length === 1 ? "it" : "them"} here: ${why}.`,
-        "wired: nothing. No channel was created, and no subscription was changed.",
+        ...lines,
+        ...(created.length > 0 ? ["created before it, and still there (a channel cannot be removed):", ...created] : []),
+        noneCreated ? "wired: nothing. No channel was created, and no subscription was changed." : "wired: nothing. No subscription was changed.",
         `not wired: ${planned}`,
-        `next: \`agent-mail doctor ${name}\` in a shell names the mailbox directory this session reads, and writes nothing. Make the channel there with ` +
-          `\`agent-mail --dir DIRECTORY channel create ${missing[0]} --purpose "TEXT"\`, then ${AGAIN}.`,
+        next,
         this.details(),
       ].join("\n");
+
+    // The channels whose existence is not known from the session's own subscriptions.
+    const asked = channels.filter((channel) => {
+      const known = status.channels.find((one) => one.name === channel);
+      return known === undefined || known.missing;
+    });
+    if (asked.length === 0) return [];
+    const dir = await this.mailboxDir(name);
+    if (this.stopped) return "agent-mail: stopped";
+    if (dir === null) {
+      return stopped(
+        [`agent-mail: whether ${plus(asked)} ${asked.length === 1 ? "exists" : "exist"} was not asked: the mailbox directory this session reads could not be established. You were asked nothing.`],
+        [],
+        `next: ${doctor}. Put that right, then ${AGAIN}.`,
+      );
     }
+    const missing: string[] = [];
+    const unsettled: string[] = [];
+    const unnameable = new Set<string>();
+    for (const channel of asked) {
+      const state = await this.channelState(dir, name, channel);
+      if (this.stopped) return "agent-mail: stopped";
+      if (state === "unknown") unsettled.push(channel);
+      // A name agent-mail will not take is asked about as a missing channel is: its creation
+      // then fails with agent-mail's own reason, before any subscription is touched.
+      if (state === "refused") unnameable.add(channel);
+      if (state === "missing" || state === "refused") missing.push(channel);
+    }
+    if (unsettled.length > 0) {
+      return stopped(
+        [`agent-mail: whether ${plus(unsettled)} ${unsettled.length === 1 ? "exists" : "exist"} could not be established: agent-mail gave no usable answer when it was asked. You were asked nothing.`],
+        [],
+        `next: ${AGAIN}. If it answers this again, ${doctor}.`,
+      );
+    }
+    if (missing.length === 0) return [];
 
     // The dialogs: one confirmation and one purpose for each channel, until one is not given.
     const purposes = new Map<string, string>();
@@ -1532,19 +1570,28 @@ export class Controller {
       if (why === null) continue;
       const confirmed = [...purposes.keys()];
       const unasked = missing.slice(index + 1);
-      return [
-        ...note,
-        `agent-mail: +${channel} does not exist and was not created: ${why}.`,
-        ...(confirmed.length > 0 ? [`agent-mail: not created either, though you confirmed ${confirmed.length === 1 ? "it" : "them"}: ${plus(confirmed)}. The line was cancelled before anything was created.`] : []),
-        ...(unasked.length > 0 ? [`agent-mail: not asked about, and not created: ${plus(unasked)}.`] : []),
-        "wired: nothing. No channel was created, and no subscription was changed.",
-        `not wired: ${planned}`,
+      return stopped(
+        [
+          `agent-mail: +${channel} does not exist and was not created: ${why}.`,
+          ...(confirmed.length > 0 ? [`agent-mail: not created either, though you confirmed ${confirmed.length === 1 ? "it" : "them"}: ${plus(confirmed)}. The line was cancelled before anything was created.`] : []),
+          ...(unasked.length > 0 ? [`agent-mail: not asked about, and not created: ${plus(unasked)}.`] : []),
+        ],
+        [],
         `next: run the same /mailbox line again to be asked again, or leave +${channel} out of the line. ${byHand(channel)}`,
-        this.details(),
-      ].join("\n");
+      );
     }
 
-    // The creations: each channel, with the purpose as John typed it, as one argument and through no shell.
+    // The dialogs can stay open for as long as John likes. If the session reads another mailbox
+    // by now, what he confirmed was asked of the wrong one: nothing is created.
+    const moved = (): string =>
+      "the mailbox directory this session reads is not the one it read when the line was typed (agent-mail's settings changed meanwhile), or it can no longer be established";
+    if ((await this.mailboxDir(name)) !== dir) {
+      if (this.stopped) return "agent-mail: stopped";
+      return stopped([`agent-mail: ${plus(missing)} ${missing.length === 1 ? "was" : "were"} not created, though you confirmed ${missing.length === 1 ? "it" : "them"}: ${moved()}.`], [], `next: ${AGAIN}; you are asked again.`);
+    }
+    if (this.stopped) return "agent-mail: stopped";
+
+    // The creations: each channel in that directory, with the purpose as John typed it, as one argument and through no shell.
     const created: string[] = [];
     const order = [...purposes.keys()];
     for (const [index, channel] of order.entries()) {
@@ -1552,7 +1599,7 @@ export class Controller {
       let result: RunResult;
       let thrown: string | null = null;
       try {
-        result = await this.deps.run(["channel", "create", channel, `--purpose=${purpose}`]);
+        result = await this.deps.run(["--dir", dir, "channel", "create", channel, `--purpose=${purpose}`]);
       } catch (error) {
         this.fail(error);
         thrown = errorKind(error);
@@ -1560,8 +1607,8 @@ export class Controller {
       }
       if (this.stopped) return "agent-mail: stopped";
       // A failed run is no proof that nothing was made, and an accepted one is no proof that
-      // this session's mailbox has the channel: either way it is read back.
-      const state = await this.channelState(name, channel);
+      // the channel is there: either way it is read back, from the same directory.
+      const state = await this.channelState(dir, name, channel);
       if (this.stopped) return "agent-mail: stopped";
       const accepted = thrown === null && result.code === 0;
       const refusal = parseRefusal(result.stderr, name, channel);
@@ -1578,29 +1625,27 @@ export class Controller {
           ? `the mailbox shows +${channel} all the same: it exists now.`
           : state === "missing"
             ? `the mailbox does not show +${channel}: it was not created.`
-            : `whether +${channel} exists now is not known: agent-mail did not say afterwards.`;
+            : state === "refused" || unnameable.has(channel)
+              ? `agent-mail does not take ${channel} as a channel's name, so there is no such channel.`
+              : `whether +${channel} exists now is not known: agent-mail did not say afterwards.`;
       const lines = accepted
         ? [
-            `agent-mail: channel create +${channel} was accepted, but this session's mailbox does not show the channel; the wiring stopped there.`,
-            `why: ${state === "missing" ? "agent-mail made the channel somewhere this session does not read, or it has gone again" : "agent-mail did not say afterwards whether the channel is there"}`,
+            `agent-mail: channel create +${channel} was accepted, but the mailbox does not show the channel afterwards; the wiring stopped there.`,
+            `why: ${state === "missing" ? "the channel is not in the mailbox: it has gone again, or agent-mail did not make it" : "agent-mail did not say afterwards whether the channel is there"}`,
           ]
         : [`agent-mail: channel create +${channel} failed; the wiring stopped there.`, `why: ${stepReason(result, refusal, name, channel, "unknown", thrown)}`, shows];
       const after = order.slice(index + 1);
       const next = accepted
-        ? `next: \`agent-mail doctor ${name}\` in a shell says which mailbox this session reads and what is wrong with it, and writes nothing. Put that right, then ${AGAIN}.`
+        ? `next: ${doctor}. Put that right, then ${AGAIN}.`
         : state === "there"
           ? `next: ${AGAIN}; +${channel} is wired then without a question.`
           : nextStep(result, refusal, name, channel, "unknown", thrown);
-      return [
-        ...note,
-        ...lines,
-        ...(created.length > 0 ? ["created before it, and still there (a channel cannot be removed):", ...created] : []),
-        ...(after.length > 0 ? [`not created: ${plus(after)}, which you confirmed; the same /mailbox line asks about ${after.length === 1 ? "it" : "them"} again.`] : []),
-        "wired: nothing. No subscription was changed.",
-        `not wired: ${planned}`,
-        next,
-        this.details(),
-      ].join("\n");
+      return stopped([...lines, ...(after.length > 0 ? [`not created: ${plus(after)}, which you confirmed; the same /mailbox line asks about ${after.length === 1 ? "it" : "them"} again.`] : [])], created, next, false);
+    }
+    // The subscriptions that follow are the session's own, by its name. They must reach the mailbox the channels were made in.
+    if (created.length > 0 && (await this.mailboxDir(name)) !== dir) {
+      if (this.stopped) return "agent-mail: stopped";
+      return stopped([`agent-mail: the line was not wired after the creation: ${moved()}.`], created, `next: ${AGAIN}.`);
     }
     return created;
   }
