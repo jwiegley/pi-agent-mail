@@ -1413,15 +1413,43 @@ export class Controller {
    * Whether the mailbox has the channel CHANNEL, as NAME's session reads it: asked with a
    * `pending` that pins the channel for that one run, which writes nothing with agent-mail 2.5
    * or later (the caller asks only then: an older one would publish the pin in the session's
-   * member record). "unknown" when agent-mail does not say (a reserved name, a mailbox that does
-   * not answer).
+   * member record). "refused" when agent-mail answers with a refusal, which it does for a name
+   * that cannot be a channel's (a reserved one); "unknown" when it gives no usable answer.
    */
-  private async channelState(name: string, channel: string): Promise<"there" | "missing" | "unknown"> {
+  private async channelState(name: string, channel: string): Promise<"there" | "missing" | "refused" | "unknown"> {
     const result = await this.deps.run(["pending", name, "--format", "json", "--channel", channel]);
     const parsed = result.spawnError || result.timedOut || result.truncated ? null : parseStatus(result.stdout);
+    if (parsed?.kind === "error") return "refused";
     if (parsed?.kind !== "ok" || result.code !== 0 || parsed.status.name !== name) return "unknown";
     const found = parsed.status.channels.find((one) => one.name === channel);
     return found === undefined ? "unknown" : found.missing ? "missing" : "there";
+  }
+
+  /**
+   * Whether `agent-mail channel create`, which takes no session name, would make a channel in
+   * the mailbox that NAME's session reads. agent-mail's settings can give one session a mailbox
+   * directory of its own; a creation would then land in another mailbox, and a channel cannot
+   * be removed. So the mailbox line of `agent-mail doctor NAME` is compared with that of
+   * `agent-mail doctor`: "same" only when both name one directory. doctor writes nothing, and
+   * its text is compared here and never shown.
+   */
+  private async createsWhereRead(name: string): Promise<"same" | "other" | "unknown"> {
+    const mailboxLine = (result: RunResult): string | null => {
+      if (result.spawnError || result.timedOut || result.aborted) return null;
+      // The line is the report's second; a long report that was cut short still holds it whole.
+      const lines = result.stdout.split("\n");
+      const at = lines.findIndex((line) => line.startsWith("mailbox "));
+      return at >= 0 && at < lines.length - 1 ? (lines[at] as string) : null;
+    };
+    let mine: string | null = null;
+    let plain: string | null = null;
+    try {
+      [mine, plain] = (await Promise.all([this.deps.run(["doctor", name]), this.deps.run(["doctor"])])).map(mailboxLine) as [string | null, string | null];
+    } catch (error) {
+      this.fail(error);
+    }
+    if (mine === null || plain === null) return "unknown";
+    return mine === plain ? "same" : "other";
   }
 
   /**
@@ -1445,11 +1473,32 @@ export class Controller {
       const known = status.channels.find((one) => one.name === channel);
       const state = known !== undefined && !known.missing ? "there" : await this.channelState(name, channel);
       if (this.stopped) return "agent-mail: stopped";
-      if (state === "missing") missing.push(channel);
+      // A name agent-mail refuses to look at is asked about as a missing one is: the creation
+      // then fails with agent-mail's own reason, before any subscription is touched.
+      if (state === "missing" || state === "refused") missing.push(channel);
     }
     if (missing.length === 0) return [];
     const plus = (list: readonly string[]): string => list.map((channel) => `+${channel}`).join(", ");
     const byHand = (channel: string): string => `A channel can also be made in a shell: \`agent-mail channel create ${channel} --purpose "TEXT"\`.`;
+
+    // Nothing is asked, and nothing created, unless the creation would land in the mailbox this session reads.
+    const where = await this.createsWhereRead(name);
+    if (this.stopped) return "agent-mail: stopped";
+    if (where !== "same") {
+      const why =
+        where === "other"
+          ? `agent-mail's settings give ${name} a mailbox directory of its own, and \`agent-mail channel create\` takes no session name, so it would make the channel in another mailbox`
+          : "it could not be established that agent-mail would make the channel in the mailbox this session reads";
+      return [
+        ...note,
+        `agent-mail: ${plus(missing)} ${missing.length === 1 ? "does" : "do"} not exist, and /mailbox does not create ${missing.length === 1 ? "it" : "them"} here: ${why}.`,
+        "wired: nothing. No channel was created, and no subscription was changed.",
+        `not wired: ${planned}`,
+        `next: \`agent-mail doctor ${name}\` in a shell names the mailbox directory this session reads, and writes nothing. Make the channel there with ` +
+          `\`agent-mail --dir DIRECTORY channel create ${missing[0]} --purpose "TEXT"\`, then ${AGAIN}.`,
+        this.details(),
+      ].join("\n");
+    }
 
     // The dialogs: one confirmation and one purpose for each channel, until one is not given.
     const purposes = new Map<string, string>();
@@ -1521,7 +1570,7 @@ export class Controller {
         continue;
       }
       if (!accepted && refusal.kind === "exists" && state === "there") {
-        created.push(`agent-mail: +${channel} exists now: another session made it meanwhile, so it was not created here, and your purpose for it was not used.`);
+        created.push(`agent-mail: +${channel} exists already (another session may have made it meanwhile), so it was not created here, and your purpose for it was not used.`);
         continue;
       }
       const shows =

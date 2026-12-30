@@ -137,6 +137,7 @@ named)
         fi
         ;;
     "pending "*) full "$2" "$6" ;;
+    "doctor "*) printf '%s\n' "agent-mail doctor: 0 finding(s)" "mailbox /m: marked with .agent-mail-mailbox-v2" "paused: no" ;;
     "channel create")
         echo "$3" >>"$FAKE_CHANNELS"
         printf '%s\n' "$4" >>"$FAKE_LOG"

@@ -5,6 +5,7 @@
 
 import { afterAll, describe, expect, test } from "bun:test";
 import { type ChildProcess, execFileSync, spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -97,6 +98,7 @@ describe.skipIf(!PROGRAM)("agent-mail pending --format json, for real", () => {
 // pass as members, and a process of any other session is refused.
 const VERSION = PROGRAM ? spawnSync(PROGRAM, ["pending", "--format", "json"], { env: env(), encoding: "utf8" }).stdout : "";
 const NATIVE = PROGRAM !== undefined && versionAtLeast((JSON.parse(VERSION || "{}").agent_mail as string | undefined) ?? "0.0.0", 2, 6);
+const ASKS = PROGRAM !== undefined && versionAtLeast((JSON.parse(VERSION || "{}").agent_mail as string | undefined) ?? "0.0.0", 2, 5);
 
 describe.skipIf(!NATIVE)("agent-mail 2.6 as the extension's reader, for real", () => {
   const mine = ["--session", String(process.pid)];
@@ -315,6 +317,11 @@ describe.skipIf(!NATIVE)("agent-mail 2.6 as the extension's reader, for real", (
     other.kill("SIGKILL");
   }, 60_000);
 
+});
+
+// /mailbox and a channel that does not exist, against a real agent-mail: wherever the extension
+// asks at all, which is agent-mail 2.5 and later (the reader's own suite above needs 2.6).
+describe.skipIf(!ASKS)("/mailbox creates a channel, for real", () => {
   test("/mailbox creates a missing channel only after a confirmation and a purpose, against the real program", async () => {
     // The extension itself, in a stand-in for Pi, on the private mailbox: its dialogs are answered here as John would.
     const answers: Array<boolean | string | undefined> = [];
@@ -488,16 +495,146 @@ describe.skipIf(!NATIVE)("agent-mail 2.6 as the extension's reader, for real", (
     expect(existsSync(record) ? readFileSync(record, "utf8") : "").not.toContain("fresh");
   });
 
-  test("asking whether a channel exists changes no file of the mailbox, the state or the runtime directory", async () => {
-    const tree = () =>
-      execFileSync("sh", ["-c", 'find "$0" -type f ! -name "*.reader" ! -name "*.turn" ! -name log -exec shasum {} + | sort', root], { encoding: "utf8" });
-    const before = tree();
-    const asked = await runAgentMail(PROGRAM as string, ["pending", "maker", "--format", "json", "--channel", "never-made"], { env: env() });
-    expect(asked.code).toBe(0);
-    expect(tree()).toBe(before);
-    expect(before).not.toContain("never-made");
+  /** Every file under DIR with the SHA-256 of its content, but for lock files and the log, which a run may touch. */
+  const snapshot = (dir: string): string[] => {
+    const out: string[] = [];
+    const walk = (at: string) => {
+      for (const entry of readdirSync(at, { withFileTypes: true }).sort((x, y) => x.name.localeCompare(y.name))) {
+        const path = join(at, entry.name);
+        if (entry.isDirectory()) walk(path);
+        else if (entry.isFile() && !/\.(reader|turn|bell)$/.test(entry.name) && entry.name !== "log") out.push(`${createHash("sha256").update(readFileSync(path)).digest("hex")} ${path}`);
+      }
+    };
+    walk(dir);
+    return out;
+  };
+
+  test("asking whether a channel exists, and where a creation would land, changes no file of the mailbox, the state or the runtime directory", async () => {
+    const before = snapshot(root);
+    // The snapshot sees the mailbox: the session's state and member record and the channels' markers are in it.
+    expect(before.length).toBeGreaterThan(5);
+    expect(before.some((line) => line.endsWith(join("members", "maker.json")))).toBe(true);
+    expect(before.some((line) => line.endsWith(join("+made", ".agent-mail-channel")))).toBe(true);
+    for (const args of [["pending", "maker", "--format", "json", "--channel", "never-made"], ["doctor", "maker"], ["doctor"]]) {
+      const asked = await runAgentMail(PROGRAM as string, args, { env: env() });
+      expect(asked.spawnError).toBeNull();
+      expect(asked.stdout.length).toBeGreaterThan(0);
+      expect(snapshot(root)).toEqual(before);
+    }
+    expect(before.join("\n")).not.toContain("never-made");
+    // And the snapshot does tell a change: a real creation alters it.
+    am(["channel", "create", "snapshot-proof", "--purpose", "shows that the snapshot sees a change"]);
+    expect(snapshot(root)).not.toEqual(before);
   });
 
+  /** The extension in a stand-in for Pi on ENVIRONMENT, with John's ANSWERS to its dialogs; what /mailbox LINE said, and what it asked. */
+  async function joinAs(session: string, environment: NodeJS.ProcessEnv, line: string, answers: Array<boolean | string | undefined>) {
+    const dialogs: string[] = [];
+    const notices: string[] = [];
+    const handlers = new Map<string, Array<(event: unknown, ctx: unknown) => unknown>>();
+    const commands = new Map<string, { handler: (args: string, ctx: unknown) => Promise<void> }>();
+    const pi = {
+      appendEntry() {},
+      registerMessageRenderer() {},
+      on(event: string, handler: (event: unknown, ctx: unknown) => unknown) {
+        handlers.set(event, [...(handlers.get(event) ?? []), handler]);
+        return () => {};
+      },
+      registerCommand(name: string, options: { handler: (args: string, ctx: unknown) => Promise<void> }) {
+        commands.set(name, options);
+      },
+      sendMessage() {},
+      getActiveTools: () => ["read", "bash", "mcp"],
+    };
+    const answer = (title: string) => {
+      dialogs.push(title);
+      if (answers.length === 0) throw new Error(`a dialog nobody expected: ${title}`);
+      return answers.shift();
+    };
+    const ui = { setStatus() {}, notify: (text: string) => notices.push(text), theme: { fg: (_color: string, text: string) => text }, confirm: async (title: string) => answer(title), input: async (title: string) => answer(title) };
+    const ctx = { mode: "rpc", hasUI: true, sessionManager: { getLatestCustomEntry: () => undefined }, isIdle: () => true, ui };
+    createAgentMailExtension({ bin: PROGRAM as string, env: environment })(pi as any);
+    const emit = (event: string, payload: unknown) => (handlers.get(event) ?? []).map((handler) => handler(payload, ctx));
+    emit("session_start", { reason: "startup" });
+    try {
+      for (let tries = 0; ; tries++) {
+        await (commands.get("mail") as { handler: (args: string, ctx: unknown) => Promise<void> }).handler("", ctx);
+        if ((notices.pop() ?? "").includes(`agent-mail: ${session}@`)) break;
+        if (tries > 200) throw new Error("the extension did not start");
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      await (commands.get("mailbox") as { handler: (args: string, ctx: unknown) => Promise<void> }).handler(line, ctx);
+      return { lines: (notices.pop() as string).split("\n"), dialogs, left: answers.length };
+    } finally {
+      emit("session_shutdown", { reason: "quit" });
+      (globalThis as any)[Symbol.for("pi-agent-mail/process-slot")] = undefined;
+      (globalThis as any)[Symbol.for("pi-agent-mail/name-binding")] = undefined;
+      await new Promise((resolve) => setTimeout(resolve, 1_500));
+    }
+  }
+
+  test("a session whose settings give it a mailbox of its own: /mailbox asks nothing and creates nothing, in either mailbox", async () => {
+    // agent-mail's config gives the session "apart" its own directory. `channel create` takes no session name,
+    // so it would make the channel in the shared mailbox, which that session does not read.
+    const shared = join(root, "shared-mailbox");
+    const own = join(root, "own-mailbox");
+    const config = join(root, "tmp", "apart.json");
+    writeFileSync(config, JSON.stringify({ dir: shared, sessions: { apart: { dir: own } } }));
+    const apart: NodeJS.ProcessEnv = { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: join(root, "home"), TMPDIR: join(root, "tmp"), AGENT_MAIL_CONFIG: config, AGENT_MAIL_NAME: "apart" };
+    const run = (args: string[]) => execFileSync(PROGRAM as string, args, { env: apart, encoding: "utf8" });
+    for (const dir of [shared, own]) {
+      run(["--dir", dir, "init"]);
+      run(["--dir", dir, "channel", "create", "fleet", "--purpose", "the default channel"]);
+    }
+    // The premise, with the real program: a creation without a name lands in the shared mailbox, and the session reads the other.
+    run(["channel", "create", "premise", "--purpose", "made without a session name"]);
+    expect(readdirSync(shared).includes("+premise")).toBe(true);
+    expect(readdirSync(own).includes("+premise")).toBe(false);
+    run(["subscribe", "apart", "fleet"]);
+    expect(readdirSync(own).some((entry) => entry === ".agent-mail")).toBe(true);
+    const before = [readdirSync(shared).sort(), readdirSync(own).sort()];
+
+    const said = await joinAs("apart", apart, "apart ++wanted", [true, "never asked for"]);
+    expect(said.dialogs).toEqual([]);
+    expect(said.left).toBe(2);
+    expect(said.lines.slice(0, 4)).toEqual([
+      "agent-mail: +wanted does not exist, and /mailbox does not create it here: agent-mail's settings give apart a mailbox directory of its own, and `agent-mail channel create` takes no session name, so it would make the channel in another mailbox.",
+      "wired: nothing. No channel was created, and no subscription was changed.",
+      "not wired: +fleet, ++wanted",
+      'next: `agent-mail doctor apart` in a shell names the mailbox directory this session reads, and writes nothing. Make the channel there with `agent-mail --dir DIRECTORY channel create wanted --purpose "TEXT"`, then run the same /mailbox line again: what is already done stays as it is.',
+    ]);
+    // Nothing was created anywhere, and the notice names no directory.
+    expect([readdirSync(shared).sort(), readdirSync(own).sort()]).toEqual(before);
+    expect(said.lines.join("\n")).not.toContain(root);
+
+    // The step the notice names, then the same line: the channel exists where the session reads, and is wired with no question.
+    run(["--dir", own, "channel", "create", "wanted", "--purpose", "made by hand, where the session reads"]);
+    const again = await joinAs("apart", apart, "apart ++wanted", []);
+    expect(again.dialogs).toEqual([]);
+    expect(again.lines[0]).toBe("agent-mail: apart joined: +fleet, ++wanted");
+    expect(readdirSync(shared).includes("+wanted")).toBe(false);
+  }, 60_000);
+
+  test("a reserved name on a /mailbox line: its creation is refused by the real program, and nothing is wired", async () => {
+    const reader: NodeJS.ProcessEnv = { ...env(), AGENT_MAIL_NAME: "maker" };
+    const subscribedNow = () => {
+      const status = parseStatus(am(["pending", "maker", "--format", "json"]));
+      return status.kind === "ok" ? status.status.channels.map((c) => c.name) : [status.kind];
+    };
+    const before = subscribedNow();
+    const channels = readdirSync(join(root, "mailbox")).filter((entry) => entry.startsWith("+")).sort();
+    const said = await joinAs("maker", reader, "maker +all", [true, "a purpose"]);
+    expect(said.dialogs).toEqual(["Create the channel +all?", "Purpose of +all: one line, at most 200 characters. Empty, or Esc, creates nothing."]);
+    expect(said.lines.slice(0, 2)).toEqual(["agent-mail: channel create +all failed; the wiring stopped there.", "why: agent-mail exited 1: the channel name all is reserved"]);
+    expect(said.lines[3]).toBe("wired: nothing. No subscription was changed.");
+    expect(said.lines[5]).toBe("next: choose another channel name (lower-case letters, digits, dots and single hyphens), and run /mailbox with it.");
+    expect(subscribedNow()).toEqual(before);
+    expect(readdirSync(join(root, "mailbox")).filter((entry) => entry.startsWith("+")).sort()).toEqual(channels);
+  }, 60_000);
+
+});
+
+describe.skipIf(!NATIVE)("agent-mail 2.6: taken, for real", () => {
   test("taken refuses a reserved name, as JSON", () => {
     const result = spawnSync(PROGRAM as string, ["taken", "agent-mail"], { env: env(), encoding: "utf8" });
     expect(result.status).toBe(1);

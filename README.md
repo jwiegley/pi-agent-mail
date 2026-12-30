@@ -72,7 +72,12 @@ A topic whose channel does not exist is created by `/mailbox`, but only after Jo
 session he typed the line in, and only with agent-mail 2.5.0 or later: the command asks agent-mail
 whether a channel exists with a `pending` that pins it for one run, which writes nothing there,
 while an older agent-mail would publish the pin as a subscription in the session's member record.
-With an older one nothing is asked and nothing is created, as before. For each missing channel Pi opens two dialogs: a confirmation that
+With an older one nothing is asked and nothing is created, as before. Nor is anything asked or
+created unless the creation would land in the mailbox the session reads: `agent-mail channel
+create` takes no session name, and agent-mail's settings can give one session a mailbox directory
+of its own, so the command first compares the mailbox line of `agent-mail doctor NAME` with that of
+`agent-mail doctor` (both write nothing, and their text is never shown). When they differ, or
+cannot be compared, the notice says so and names the by-hand command with `--dir`. For each missing channel Pi opens two dialogs: a confirmation that
 names the channel (`Create the channel +a?`), and then a line for its purpose, which every session
 sees in `agent-mail channels` (one line, at most 200 characters). All the dialogs come before
 anything is created. Declining, dismissing a dialog, or giving an empty or too long purpose cancels
@@ -84,12 +89,17 @@ the purpose as one argument and through no shell, and is read back from the mail
 notice says `created +a, with the purpose: ...`; then the line is wired as it asks. A creation that
 agent-mail refuses (a name a session has, a reserved name, an unwritable mailbox) is reported as a
 failed step is, with `channel create +a failed`, the reason, what the mailbox shows, and the next
-step, and wires nothing. A channel cannot be removed or renamed, which is why a mistyped name is
+step, and wires nothing. A reserved name is asked about as a missing channel is (agent-mail will
+not even say whether it is there), so its creation is tried and refused before any subscription is
+touched. A channel cannot be removed or renamed, which is why a mistyped name is
 asked about and never created silently. Existing channels are wired with no dialog. Only this
 command, typed by John, creates a channel: mail cannot, the agent's turns cannot, and the agent's
-own `subscribe` tool still creates none. Where Pi has no dialog (print and JSON modes), nothing is
-created, and the notice of the refused subscribe says how to make the channel in a shell:
-`agent-mail channel create NAME --purpose "TEXT"`; `agent-mail channels` lists those that exist.
+own `subscribe` tool still creates none. Where Pi has no dialog, nothing is created. Print and
+JSON modes have no notice either, and the extension starts nothing there: `/mailbox` then writes
+to standard error that it asks nothing and creates no channel in this mode, and how each topic's
+channel is made in a shell, `agent-mail channel create NAME --purpose "TEXT"` (`agent-mail
+channels` lists those that exist). A Pi with notices but without dialogs wires the line as before,
+and the notice of a refused subscribe names the same command.
 
 NAME, when the session's agent-deck title gives a mailbox name, must be that name; nothing is
 changed otherwise, or when a word is not a topic spec. When the title gives none (a reserved

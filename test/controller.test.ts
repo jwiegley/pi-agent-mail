@@ -1738,11 +1738,29 @@ describe("/mailbox: the join line, wired by the extension", () => {
    * exist is refused as agent-mail refuses it, and `pending --channel X` says whether X is
    * there. `create` may answer a creation itself, with `made` true when the channel is made all the same.
    */
-  const world = (options: { extra?: string[]; version?: string; create?: (channel: string, purpose: string) => { result: RunResult; made?: boolean } | undefined; shows?: (channel: string) => boolean | undefined } = {}) => {
+  const DOCTOR_TEXT = (dir: string) => ok(`agent-mail doctor: 0 finding(s)\nmailbox ${dir}: marked with .agent-mail-mailbox-v2\npaused: no\n`);
+  const world = (
+    options: {
+      extra?: string[];
+      version?: string;
+      create?: (channel: string, purpose: string) => { result: RunResult; made?: boolean } | undefined;
+      shows?: (channel: string) => boolean | undefined;
+      /** What `agent-mail doctor` answers, for the session (NAMED) and without a name; by default both read one mailbox. */
+      doctor?: (named: boolean) => RunResult;
+      /** Names agent-mail refuses to look at as channels. */
+      reserved?: string[];
+    } = {},
+  ) => {
     const exists = new Set(["fleet", "old", "kept", ...(options.extra ?? [])]);
     const purposes = new Map<string, string>();
     const subs = new Map<string, Sub>(CHANNELS.map((channel) => [channel.name, channel]));
+    const reserved = new Set(options.reserved ?? []);
     const script = fullScript((args) => {
+      if (args[0] === "doctor") return options.doctor?.(args.length > 1) ?? DOCTOR_TEXT("/m");
+      if (args.includes("--channel") && reserved.has(args[args.indexOf("--channel") + 1] as string)) {
+        return json({ v: 1, agent_mail: options.version ?? "2.6.0", name: "pi", error: "bad_setting", problem: "--channels is ['x']; the channel name 'x' is reserved" }, 1);
+      }
+      if ((args[0] === "subscribe" || (args[0] === "channel" && args[1] === "create")) && reserved.has(args[2] as string)) return said(`agent-mail: the channel name '${args[2]}' is reserved\n`);
       if (args[0] === "channel" && args[1] === "create") {
         const channel = args[2] as string;
         const purpose = (args[3] as string).replace(/^--purpose=/, "");
@@ -1984,23 +2002,87 @@ describe("/mailbox: the join line, wired by the extension", () => {
     }
   });
 
-  test("a name agent-mail will not take as a channel is not asked about: the subscribe says why, as before", async () => {
-    // agent-mail does not say whether a reserved name's channel is there, so nothing is asked and nothing created.
-    const h = harness(
-      fullScript((args) => {
-        if (args.includes("--channel")) return json({ v: 1, agent_mail: "2.6.0", name: "pi", error: "bad_setting", problem: "--channels is ['all']; the channel name 'all' is reserved" }, 1);
-        if (args[0] === "subscribe" && args[2] === "all") return said("agent-mail: the channel name 'all' is reserved\n");
-        if (args[0] === "subscribe" || args[0] === "unsubscribe") return ok("done\n");
-        if (args.includes("json")) return json(status({ agent_mail: "2.6.0" }));
-        return undefined;
-      }),
-    );
+  test("a reserved name is asked about as a missing channel is, and its creation is refused before any subscription is touched", async () => {
+    // agent-mail refuses even to say whether a reserved name's channel is there. The line is not wired past it:
+    // the creation is tried once John confirmed it, agent-mail refuses it, and nothing was subscribed or dropped.
+    const w = world({ reserved: ["all"] });
+    const h = harness(w.script);
     await h.controller.start("tui");
-    const j = john();
-    const text = await h.controller.mailbox("pi +all", j.ask);
-    expect(j.dialogs).toEqual([]);
-    expect(creations(h)).toEqual([]);
-    expect(text).toContain("agent-mail: subscribe +all failed; the wiring stopped there.\nwhy: agent-mail exited 1: the channel name all is reserved\n");
+    const j = john(true, "a purpose");
+    const lines = (await h.controller.mailbox("pi +all", j.ask)).split("\n");
+    expect(j.dialogs).toEqual([CONFIRM("all"), PURPOSE("all")]);
+    expect(creations(h)).toEqual([["channel", "create", "all", "--purpose=a purpose"]]);
+    expect(lines.slice(0, 6)).toEqual([
+      "agent-mail: channel create +all failed; the wiring stopped there.",
+      "why: agent-mail exited 1: the channel name all is reserved",
+      "whether +all exists now is not known: agent-mail did not say afterwards.",
+      "wired: nothing. No subscription was changed.",
+      "not wired: drop +old, +fleet, +all",
+      "next: choose another channel name (lower-case letters, digits, dots and single hyphens), and run /mailbox with it.",
+    ]);
+    expect(wiring(h)).toEqual([]);
+    expect(lines.slice(6).join("\n")).toContain("+old: 0 waiting (wake, write)");
+    // Declined, it is not created and nothing is wired either.
+    const declined = harness(world({ reserved: ["all"] }).script);
+    await declined.controller.start("tui");
+    const text = await declined.controller.mailbox("pi +all", john(false).ask);
+    expect(text.split("\n")[0]).toBe("agent-mail: +all does not exist and was not created: you declined, or dismissed the dialog.");
+    expect(creations(declined)).toEqual([]);
+    expect(wiring(declined)).toEqual([]);
+  });
+
+  test("nothing is asked or created unless the creation would land in the mailbox this session reads", async () => {
+    const NEXT = `next: \`agent-mail doctor pi\` in a shell names the mailbox directory this session reads, and writes nothing. Make the channel there with \`agent-mail --dir DIRECTORY channel create new --purpose "TEXT"\`, then ${AGAIN}.`;
+    const cases: Array<[(named: boolean) => RunResult, string]> = [
+      // agent-mail's settings give this session a mailbox of its own: `channel create`, which takes no name, would make the channel elsewhere.
+      [
+        (named) => DOCTOR_TEXT(named ? "/h/secret-text/private" : "/h/secret-text/Mailbox"),
+        "agent-mail's settings give pi a mailbox directory of its own, and `agent-mail channel create` takes no session name, so it would make the channel in another mailbox",
+      ],
+      // Whenever the two cannot be compared, nothing is created either.
+      [(named) => (named ? ok("agent-mail doctor: 1 finding(s)\nfinding: mailbox /h/secret-text cannot be read\n", 1) : DOCTOR_TEXT("/m")), "it could not be established that agent-mail would make the channel in the mailbox this session reads"],
+      [() => ({ ...ok(""), code: null, timedOut: true }), "it could not be established that agent-mail would make the channel in the mailbox this session reads"],
+      [() => ({ ...ok(""), code: null, spawnError: "ENOENT" }), "it could not be established that agent-mail would make the channel in the mailbox this session reads"],
+      // A report cut short in the middle of the mailbox line is not compared.
+      [() => ({ ...ok("agent-mail doctor: 0 finding(s)\nmailbox /m"), truncated: true }), "it could not be established that agent-mail would make the channel in the mailbox this session reads"],
+      [
+        () => {
+          throw new Error("/h/secret-text");
+        },
+        "it could not be established that agent-mail would make the channel in the mailbox this session reads",
+      ],
+    ];
+    for (const [doctor, why] of cases) {
+      const w = world({ doctor });
+      const h = harness(w.script);
+      await h.controller.start("tui");
+      const j = john();
+      const lines = (await h.controller.mailbox("pi ++new", j.ask)).split("\n");
+      expect(j.dialogs).toEqual([]);
+      expect(creations(h)).toEqual([]);
+      expect(wiring(h)).toEqual([]);
+      expect(lines.slice(0, 4)).toEqual([
+        `agent-mail: +new does not exist, and /mailbox does not create it here: ${why}.`,
+        "wired: nothing. No channel was created, and no subscription was changed.",
+        "not wired: drop +old, +fleet, ++new",
+        NEXT,
+      ]);
+      // doctor's own text, which names directories, is compared and never shown.
+      expect(lines.join("\n")).not.toContain("secret-text");
+      expect(w.exists.has("new")).toBe(false);
+    }
+    // A report that is long, and cut after the mailbox line, still compares: the line is whole.
+    const long = world({ doctor: () => ({ ...ok(`agent-mail doctor: 0 finding(s)\nmailbox /m: marked\n${"direct mail: x\n".repeat(50)}cut he`), truncated: true }) });
+    const h = harness(long.script);
+    await h.controller.start("tui");
+    expect((await h.controller.mailbox("pi +new", john(true, "p").ask)).split("\n")[0]).toBe("agent-mail: created +new, with the purpose: p");
+    // The question is asked with the session's name and without it, and before any dialog.
+    expect(h.runs.filter((args) => args[0] === "doctor")).toEqual([["doctor", "pi"], ["doctor"]]);
+    // A line whose channels all exist asks agent-mail's doctor nothing.
+    const none = harness(world({ extra: ["there"] }).script);
+    await none.controller.start("tui");
+    await none.controller.mailbox("pi +there", john().ask);
+    expect(none.runs.some((args) => args[0] === "doctor")).toBe(false);
   });
 
   test("a second creation that fails leaves the first, which cannot be removed, and says so", async () => {
@@ -2037,7 +2119,7 @@ describe("/mailbox: the join line, wired by the extension", () => {
       },
     });
     expect((await asked).split("\n").slice(0, 2)).toEqual([
-      "agent-mail: +new exists now: another session made it meanwhile, so it was not created here, and your purpose for it was not used.",
+      "agent-mail: +new exists already (another session may have made it meanwhile), so it was not created here, and your purpose for it was not used.",
       "agent-mail: pi joined: dropped +old, +fleet, +new",
     ]);
     // The run failed after the channel was made (its answer could not be printed): the notice says that it exists, and to run the line again.

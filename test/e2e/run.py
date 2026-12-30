@@ -11,8 +11,9 @@ anyway, blocked; the other mail tools through the real pi-mcp-adapter beside
 the extension's lock; the bash guard; /mail; a session replacement; /mailbox
 NAME in a session whose title is reserved; a /mailbox line that names a
 channel that does not exist, which is created only once the dialogs were
-answered with a confirmation and a purpose, and is then wired; and that no
-doorbell outlives Pi.
+answered with a confirmation and a purpose, and is then wired; print and
+JSON modes, where /mailbox creates nothing and says so on standard error; and
+that no doorbell outlives Pi.
 With an older agent-mail it checks the wake notice and the model's receive.
 
 Environment:
@@ -638,6 +639,45 @@ def joining_run(program):
         ok(pi.close() == 0, "Pi did not exit cleanly")
 
 
+def no_dialog_run(program):
+    """Pi's print and JSON modes have no dialog and no notice: /mailbox creates nothing there, and
+    says on standard error how a channel is made by hand."""
+    for mode in (["-p"], ["--mode", "json"]):
+        with TemporaryDirectory() as root:
+            mailbox = Mailbox(Path(root), program)
+            mailbox.run("channel", "create", "fleet", "--purpose", "the default channel, which every join subscribes to")
+            base = mailbox.base
+            before = sorted(entry.name for entry in (base / "mailbox").iterdir() if entry.name.startswith("+"))
+            subscribed = mailbox.run("pending", NAME, "--format", "json")
+            env = {
+                "PATH": os.environ["PATH"],
+                "HOME": str(base / "home"),
+                "TMPDIR": str(base / "tmp"),
+                "PI_CODING_AGENT_DIR": str(base / "agent"),
+                "PI_OFFLINE": "1",
+                "AGENT_MAIL_CONFIG": str(mailbox.config),
+                "AGENT_MAIL_NAME": NAME,
+            }
+            if not USE_ENTRY_BIN:
+                env["PI_AGENT_MAIL_BIN"] = program
+            command = [PI, *mode, "--offline", "--no-session", "--no-context-files", "--no-extensions", "--no-skills", "--no-prompt-templates"]
+            command += ["--no-approve", "--extension", str(EXTENSION), "--extension", str(FAUX), "--provider", "synthetic-mail", "--model", "target"]
+            command += [f"/mailbox {NAME} ++ops !+treasury-fleet"]
+            result = subprocess.run(command, cwd=base / "project", env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=DEADLINE, check=False)
+            what = " ".join(mode)
+            ok(result.returncode == 0, f"pi {what} did not exit cleanly: {result.returncode} {result.stderr[-2000:]}")
+            ok("agent-mail: Pi has no dialog in this mode, so /mailbox asks nothing and creates no channel here." in result.stderr, f"pi {what} does not say that nothing is created: {result.stderr}")
+            ok(
+                'made by hand, in a shell: `agent-mail channel create ops --purpose "TEXT"`, `agent-mail channel create treasury-fleet --purpose "TEXT"`' in result.stderr,
+                f"pi {what} does not say how a channel is made by hand: {result.stderr}",
+            )
+            ok("agent-mail:" not in result.stdout, f"pi {what} put the notice into its output: {result.stdout}")
+            after = sorted(entry.name for entry in (base / "mailbox").iterdir() if entry.name.startswith("+"))
+            ok(after == before, f"pi {what} changed the channels: {after}")
+            now = json.loads(mailbox.run("pending", NAME, "--format", "json"))["channels"]
+            ok(now == json.loads(subscribed)["channels"], f"pi {what} changed the subscriptions: {now}")
+
+
 def main():
     program = os.environ.get("PI_AGENT_MAIL_TEST_BIN")
     if not program:
@@ -653,10 +693,11 @@ def main():
         full_run(program, adapter)
         joining_run(program)
     replacement_run(program)
+    no_dialog_run(program)
     legacy = os.environ.get("PI_AGENT_MAIL_LEGACY_BIN")
     if legacy:
         legacy_run(legacy)
-    runs = ("native, naming, joining" if reader else "full, joining") + (" with the adapter" if adapter else " without the adapter") + ", replacement" + (", legacy" if legacy else "")
+    runs = ("native, naming, joining" if reader else "full, joining") + (" with the adapter" if adapter else " without the adapter") + ", replacement, no dialog" + (", legacy" if legacy else "")
     print(f"e2e: {CHECKS} assertions passed; {EVENTS} events, none an extension error ({runs})")
 
 

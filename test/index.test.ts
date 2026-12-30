@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { createAgentMailExtension, NAME_ENTRY, optionsFromEnv } from "../src/index.ts";
+import { createAgentMailExtension, NAME_ENTRY, noDialogHint, optionsFromEnv } from "../src/index.ts";
 import { RECEIVE_BLOCKED } from "../src/controller.ts";
 import { GUARD_REASON, GUARD_REASON_READER } from "../src/tools.ts";
 import { literal, nothingMatches, privateCopy } from "./processes.ts";
@@ -677,6 +677,56 @@ describe("/mailbox and a channel that does not exist, end to end", () => {
     expect(s.subs()).toBe("");
     s.f.emit("session_shutdown", { reason: "quit" }, s.c.ctx);
     rmSync(s.dir, { recursive: true, force: true });
+  });
+
+  test("print and JSON modes, which have no UI at all, create nothing and say on standard error how a channel is made by hand", async () => {
+    for (const mode of ["print", "json"]) {
+      const dir = mkdtempSync(join(tmpdir(), "pi-agent-mail-noui-"));
+      process.env.FAKE_MODE = "named";
+      process.env.AGENT_MAIL_NAME = "pi";
+      process.env.FAKE_CHANNELS = join(dir, "channels");
+      process.env.FAKE_LOG = join(dir, "log");
+      writeFileSync(process.env.FAKE_CHANNELS, "");
+      const f = fakePi();
+      createAgentMailExtension({ bin: FAKE, env: process.env })(f.pi as any);
+      const c = fakeCtx(mode);
+      // No dialog may be opened there: one that is, fails the test.
+      Object.assign(c.ctx.ui, {
+        confirm: async () => {
+          throw new Error("a dialog was opened in a mode without UI");
+        },
+        input: async () => {
+          throw new Error("a dialog was opened in a mode without UI");
+        },
+      });
+      expect(c.ctx.hasUI).toBe(false);
+      f.emit("session_start", { reason: "startup" }, c.ctx);
+      const written: string[] = [];
+      const real = process.stderr.write;
+      (process.stderr as any).write = (text: string) => {
+        written.push(String(text));
+        return true;
+      };
+      try {
+        await f.commands.get("mailbox").handler("pi ++treasury-fleet !+other", c.ctx);
+      } finally {
+        (process.stderr as any).write = real;
+      }
+      const said = written.join("");
+      expect(c.notices).toEqual([]);
+      expect(said).toContain(`agent-mail: /mailbox cannot wire this session now; nothing was changed\nagent-mail: inactive (Pi's ${mode} mode)\n`);
+      expect(said).toContain(
+        "agent-mail: Pi has no dialog in this mode, so /mailbox asks nothing and creates no channel here. A channel that does not exist is made by hand, in a shell: " +
+          '`agent-mail channel create treasury-fleet --purpose "TEXT"`, `agent-mail channel create other --purpose "TEXT"` (`agent-mail channels` lists those that exist). ' +
+          "Then run the /mailbox line in an interactive Pi session.\n",
+      );
+      expect(readFileSync(join(dir, "channels"), "utf8")).toBe("");
+      expect(existsSync(join(dir, "log"))).toBe(false);
+      f.emit("session_shutdown", { reason: "quit" }, c.ctx);
+      (globalThis as any)[Symbol.for("pi-agent-mail/process-slot")] = undefined;
+      rmSync(dir, { recursive: true, force: true });
+    }
+    expect(noDialogHint("not a join line")).toContain('`agent-mail channel create NAME --purpose "TEXT"`');
   });
 
   test("a Pi without dialogs is never asked and creates nothing", async () => {

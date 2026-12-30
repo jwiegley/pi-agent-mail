@@ -9,7 +9,7 @@
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
-import { type Asker, type Config, Controller, type Deps, type ProcessSlot } from "./controller.ts";
+import { type Asker, type Config, Controller, type Deps, parseJoinLine, type ProcessSlot } from "./controller.ts";
 import { handoverAgentMail, runAgentMail, sessionEnvironment, startDoorbell, startedBy } from "./process.ts";
 import { deliveryLine, type Theme } from "./render.ts";
 import { guardBash } from "./tools.ts";
@@ -116,6 +116,17 @@ function processSlot(): ProcessSlot {
 function unref<T extends { unref?: () => unknown }>(timer: T): T {
   timer.unref?.();
   return timer;
+}
+
+/** What /mailbox adds where Pi has no dialog: that it creates no channel there, and how one is made by hand. */
+export function noDialogHint(args: string): string {
+  const topics = parseJoinLine(args)?.specs.map((spec) => spec.channel) ?? [];
+  const commands = (topics.length > 0 ? topics : ["NAME"]).map((channel) => `\`agent-mail channel create ${channel} --purpose "TEXT"\``).join(", ");
+  return (
+    "agent-mail: Pi has no dialog in this mode, so /mailbox asks nothing and creates no channel here. " +
+    `A channel that does not exist is made by hand, in a shell: ${commands} (\`agent-mail channels\` lists those that exist). ` +
+    "Then run the /mailbox line in an interactive Pi session."
+  );
 }
 
 /**
@@ -341,7 +352,18 @@ export function createAgentMailExtension(options: AgentMailOptions = {}): (pi: E
         if (options.disabled) text = "agent-mail: off (PI_AGENT_MAIL=off)";
         else if (controller) text = await controller.mailbox(args, asker(ctx));
         else text = "agent-mail: not started";
-        if (ctx.hasUI) ctx.ui.notify(text, "info");
+        if (ctx.hasUI) {
+          ctx.ui.notify(text, "info");
+          return;
+        }
+        // Print and JSON modes have neither a notice nor a dialog. What /mailbox did not do is
+        // said on standard error, which is no part of either mode's output, with the command
+        // that makes a channel by hand: nothing is created here.
+        try {
+          process.stderr.write(`${text}\n${noDialogHint(args)}\n`);
+        } catch {
+          // A closed standard error changes nothing: there is no one to tell.
+        }
       },
     });
 
