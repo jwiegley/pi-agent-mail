@@ -89,8 +89,12 @@ confirmed for, nothing is handed to the agent's own server, and the notice says 
 reads another mailbox now. When the directory cannot be established, or when agent-mail gives no
 plain answer to whether a channel exists (a timeout, an internal error, any refusal but its exact
 refusal of that channel's name for that session), the line stops before John is asked anything and
-before any subscription is changed: a failed question is never read as a missing channel. A line
-whose channels all exist asks for no directory and is wired as it always was.
+before any subscription is changed: a failed question is never read as a missing channel. The
+directory counts only from a doctor report that names exactly one mailbox and ended as doctor
+ends, and agent-mail's refusal of a name only from a run that ended as its refusals end. Before
+agent-mail 2.6, a line that created a channel is never handed to the agent's own server, which
+takes no directory: when that server holds the lock, the notice says to run the line again in a
+few minutes. A line whose channels all exist asks for no directory and is wired as it always was.
 
 For each missing channel Pi opens two dialogs: a confirmation that
 names the channel (`Create the channel +a?`), and then a line for its purpose, which every session
@@ -117,7 +121,9 @@ the notice of a refused subscribe says the same. Every such instruction gives `a
 create NAME --purpose "TEXT"` and says where that makes the channel: in agent-mail's usual
 mailbox, so that when `agent-mail doctor SESSION` names another mailbox directory than `agent-mail
 doctor` does, `--dir DIRECTORY` goes before `channel`. `agent-mail channels SESSION` lists the
-channels that exist in the session's mailbox.
+channels that exist in the session's mailbox. Where `/mailbox` can create nothing (no dialog, or an
+agent-mail before 2.5), every notice of a line that did not join ends with that instruction, also
+when the line stopped before it reached the topic whose channel is missing.
 
 NAME, when the session's agent-deck title gives a mailbox name, must be that name; nothing is
 changed otherwise, or when a word is not a topic spec. When the title gives none (a reserved

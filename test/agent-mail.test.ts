@@ -755,6 +755,63 @@ describe.skipIf(!ASKS)("/mailbox creates a channel, for real", () => {
     expect(readdirSync(join(root, "mailbox")).filter((entry) => entry.startsWith("+")).sort()).toEqual(channels);
   }, 60_000);
 
+
+  test("an unclear answer of the real program to whether a channel exists: John is not asked, nothing is created, nothing is dropped", async () => {
+    const reader: NodeJS.ProcessEnv = { ...env(), AGENT_MAIL_NAME: "maker" };
+    const run = (args: string[]) => execFileSync(PROGRAM as string, args, { env: env(), encoding: "utf8" });
+    if (!readdirSync(join(root, "mailbox")).includes("+exists-already")) run(["channel", "create", "exists-already", "--purpose", "a channel that exists, and that maker does not subscribe to"]);
+    const state = () => {
+      const status = parseStatus(run(["pending", "maker", "--format", "json"]));
+      const subscribed = status.kind === "ok" ? status.status.channels.map((c) => `${c.write ? "!" : ""}${c.wake ? "++" : "+"}${c.name}`) : [status.kind];
+      return { subscribed, channels: readdirSync(join(root, "mailbox")).filter((entry) => entry.startsWith("+")).sort() };
+    };
+    // maker gets a subscription that the lines below do not name: an unclear answer must not let a line drop it.
+    if (!readdirSync(join(root, "mailbox")).includes("+must-stay")) run(["channel", "create", "must-stay", "--purpose", "a subscription that an unclear answer must not drop"]);
+    run(["subscribe", "maker", "must-stay", "--wake"]);
+    const before = state();
+    expect(before.subscribed).toContain("++must-stay");
+    /** The real program, except for a run that asks about a channel: there FAULT runs, with "$@" that run's arguments. */
+    const faulty = (label: string, fault: string) => {
+      const path = join(root, "tmp", `faulty-${label}`);
+      writeFileSync(path, `#!/bin/sh\ncase " $* " in\n*" --channel "*)\n  ${fault}\n  ;;\nesac\nexec '${PROGRAM}' "$@"\n`);
+      chmodSync(path, 0o755);
+      return path;
+    };
+    const real = `'${PROGRAM}' "$@"`;
+    // Each fault with the topic asked about, and what the real program then answers: [status, signal, a word of its standard output].
+    const cases: Array<[string, string, string, [number | null, string | null, string] | null]> = [
+      ["setting", `AGENT_MAIL_MAX_BYTES=not-a-number exec ${real}`, "exists-already", [1, null, '"error": "bad_setting"']],
+      ["missing", `AGENT_MAIL_DIR='${join(root, "no-such-mailbox")}' exec ${real}`, "exists-already", [1, null, '"error": "mailbox_missing"']],
+      ["usage", `exec ${real} --no-such-option`, "exists-already", [2, null, ""]],
+      // agent-mail's own refusal of a reserved name, from a run that was killed, or that ended with another status than a refusal's.
+      ["killed", `${real}; kill -9 $$`, "all", [null, "SIGKILL", "the channel name 'all' is reserved"]],
+      ["status2", `${real}; exit 2`, "all", [2, null, "the channel name 'all' is reserved"]],
+      ["status0", `${real}; exit 0`, "all", [0, null, "the channel name 'all' is reserved"]],
+      // No answer within the 10 s a run gets.
+      ["slow", "sleep 30", "exists-already", null],
+    ];
+    for (const [label, fault, topic, premise] of cases) {
+      const program = faulty(label, fault);
+      if (premise !== null) {
+        const answer = await runAgentMail(program, ["pending", "maker", "--format", "json", "--channel", topic], { env: env() });
+        expect([label, answer.code, answer.signal]).toEqual([label, premise[0], premise[1]]);
+        expect(answer.stdout).toContain(premise[2]);
+      }
+      const said = await joinAs("maker", reader, `maker +${topic}`, [], program);
+      expect([label, said.dialogs]).toEqual([label, []]);
+      expect([label, ...said.lines.slice(0, 2)]).toEqual([
+        label,
+        `agent-mail: whether +${topic} exists could not be established: agent-mail gave no usable answer when it was asked. You were asked nothing.`,
+        "wired: nothing. No channel was created, and no subscription was changed.",
+      ]);
+      expect([label, state()]).toEqual([label, before]);
+    }
+    // The same two lines with the real program itself: the channel that exists is wired with no question, and nothing was wrong with it.
+    const plain = await joinAs("maker", reader, `maker ${before.subscribed.filter((entry) => entry !== "+fleet").join(" ")} +exists-already`, []);
+    expect(plain.dialogs).toEqual([]);
+    expect(plain.lines[0]).toContain("agent-mail: maker joined: ");
+    expect(state().subscribed).toContain("+exists-already");
+  }, 180_000);
 });
 
 describe.skipIf(!NATIVE)("agent-mail 2.6: taken, for real", () => {

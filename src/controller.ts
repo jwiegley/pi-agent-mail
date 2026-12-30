@@ -351,6 +351,18 @@ export function byHand(name: string, channel: string): string {
   );
 }
 
+/**
+ * What a notice ends with where /mailbox can create no channel (WHY) and the line did not join:
+ * that a topic may lack its channel, and how one is made by hand for NAME's session.
+ */
+export function noCreationHint(name: string, topics: readonly string[], why: string): string {
+  const commands = topics.map((channel) => `\`agent-mail channel create ${channel} --purpose "TEXT"\``).join(", ");
+  return (
+    `agent-mail: /mailbox creates no channel here: ${why}. If a topic of this line has no channel yet, make it in a shell: ${commands}. ` +
+    `That makes it in agent-mail's usual mailbox; if \`agent-mail doctor ${name}\` names another mailbox directory than \`agent-mail doctor\` does, this session reads that one, and \`--dir DIRECTORY\` goes before \`channel\`.`
+  );
+}
+
 /** agent-mail's limit for a channel's purpose, in characters. */
 const PURPOSE_MAX = 200;
 const RUNTIME =
@@ -1237,6 +1249,27 @@ export class Controller {
    * this command creates a channel, and only so: no mail and no turn of the agent reaches it.
    */
   async mailbox(args: string, ask: Asker | null = null): Promise<string> {
+    const text = await this.mailboxLine(args, ask);
+    try {
+      // Where no channel can be created (no dialog, or an agent-mail before 2.5), a line that did
+      // not join may have failed for a channel that does not exist, at that topic or before the
+      // line reached it. So its notice always says how a channel is made by hand.
+      const line = parseJoinLine(args);
+      const status = this.status;
+      if (this.stopped || line === null || line.specs.length === 0 || status === null || this.mode !== "full") return text;
+      const old = !versionAtLeast(status.agentMail, 2, 5);
+      if (ask !== null && !old) return text;
+      if (/^agent-mail: \S+ joined: /m.test(text) || /[Nn]othing was changed/.test(text) || text.includes("agent-mail channel create")) return text;
+      const why = ask === null ? "this Pi has no dialog to ask in" : "that needs agent-mail 2.5.0 or later";
+      return `${text}\n${noCreationHint(this.name ?? line.name ?? "SESSION", line.specs.map((spec) => spec.channel), why)}`;
+    } catch (error) {
+      this.fail(error);
+      return text;
+    }
+  }
+
+  /** The line itself (see mailbox). */
+  private async mailboxLine(args: string, ask: Asker | null): Promise<string> {
     // What agent-mail has accepted so far and the step in hand, for the notice of a failure that nothing foresaw.
     const accepted: JoinStep[] = [];
     let current: JoinStep | null = null;
@@ -1398,11 +1431,16 @@ export class Controller {
         // did not start is another reader, which no call of the agent's can pass, and a lock
         // file that cannot be opened is held by no one: those are refusals like any other.
         const maybeServer = refusal.kind === "lock_held" || refusal.kind === "silent" || refusal.kind === "unrecognized";
-        // The agent's own server wires where the session reads now: nothing is handed to it once that is another mailbox.
-        if (thrown === null && result.code === NOT_READER && !this.native && holder !== "other" && maybeServer && moved.length === 0) {
-          return this.handOver(name, head, left, now, refusal, holder);
-        }
-        const next = nextStep(result, refusal, name, step.channel, holder, thrown);
+        const serverLock = thrown === null && result.code === NOT_READER && !this.native && holder !== "other" && maybeServer;
+        // The agent's own server takes no directory: it wires where the session reads at that
+        // moment. So nothing is handed to it for a line that is pinned to the directory of a
+        // creation; such a line is finished by /mailbox itself, once the server lets go.
+        if (serverLock && dir === null) return this.handOver(name, head, left, now, refusal, holder);
+        const next = serverLock
+          ? `next: this session's own agent-mail server most likely holds ${name}'s reader lock, as it does for some minutes after the agent's last mail call. ` +
+            "The agent was not asked to finish this line, because its server cannot be told which mailbox directory to wire in. " +
+            `Wait a few minutes, then ${AGAIN}; what was created exists now, so nothing is asked about it.`
+          : nextStep(result, refusal, name, step.channel, holder, thrown);
         if (now === null) {
           return [
             ...head,
@@ -1473,10 +1511,16 @@ export class Controller {
       return null;
     }
     if (result.spawnError || result.timedOut || result.aborted) return null;
-    // The line is the report's second; a long report that was cut short still holds it whole.
+    // doctor exits 0, or 1 when it has findings. A report that was cut short for its length
+    // (this extension ended the run) still holds the line whole; any other ending settles nothing.
+    if (!result.truncated && (result.signal !== null || (result.code !== 0 && result.code !== 1))) return null;
     const lines = result.stdout.split("\n");
-    const at = lines.findIndex((line) => line.startsWith("mailbox "));
-    if (at < 0 || at >= lines.length - 1) return null;
+    // Exactly one line may name the mailbox: two of them, which a directory name with a line
+    // break in it produces, say nothing certain.
+    const named = lines.flatMap((line, index) => (line.startsWith("mailbox ") ? [index] : []));
+    if (named.length !== 1) return null;
+    const at = named[0] as number;
+    if (at >= lines.length - 1) return null;
     // As agent-mail names it, a relative directory among them: agent-mail resolves it from the
     // directory it runs in, which is this Pi's for every run of this extension.
     const dir = /^mailbox (.+): (?:~\/Mailbox, which needs no marker|marked with \.agent-mail-mailbox-v2)$/.exec(lines[at] as string)?.[1];
@@ -1500,11 +1544,13 @@ export class Controller {
       if (result.spawnError || result.timedOut || result.truncated || result.aborted) return "unknown";
       const parsed = parseStatus(result.stdout);
       if (parsed.kind === "ok") {
-        if (result.code !== 0 || parsed.status.name !== name) return "unknown";
+        if (result.code !== 0 || result.signal !== null || parsed.status.name !== name) return "unknown";
         const found = parsed.status.channels.find((one) => one.name === channel);
         return found === undefined ? "unknown" : found.missing ? "missing" : "there";
       }
-      return refusesChannelName(result.stdout, name, channel) ? "refused" : "unknown";
+      // agent-mail ends a refusal with status 1: the same words from a run that was killed, or that
+      // ended with any other status, settle nothing.
+      return result.code === 1 && result.signal === null && refusesChannelName(result.stdout, name, channel) ? "refused" : "unknown";
     } catch (error) {
       this.fail(error);
       return "unknown";

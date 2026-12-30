@@ -1092,6 +1092,10 @@ describe("/mailbox: the join line, wired by the extension", () => {
   /** How a channel is made by hand: the bare command makes it in agent-mail's usual mailbox, which need not be the session's. */
   const BYHAND = (channel: string) =>
     `\`agent-mail channel create ${channel} --purpose "TEXT"\` in a shell makes it in agent-mail's usual mailbox; if \`agent-mail doctor pi\` names another mailbox directory than \`agent-mail doctor\` does, this session reads that one, and \`--dir DIRECTORY\` goes before \`channel\``;
+  /** What a notice ends with where /mailbox can create nothing and the line did not join. */
+  const NO_CREATION = (topics: string[], why = "this Pi has no dialog to ask in") =>
+    `agent-mail: /mailbox creates no channel here: ${why}. If a topic of this line has no channel yet, make it in a shell: ${topics.map((channel) => `\`agent-mail channel create ${channel} --purpose "TEXT"\``).join(", ")}. ` +
+    "That makes it in agent-mail's usual mailbox; if `agent-mail doctor pi` names another mailbox directory than `agent-mail doctor` does, this session reads that one, and `--dir DIRECTORY` goes before `channel`.";
   const NO_CHANNEL_NEXT = (channel: string) =>
     `next: in a shell, \`agent-mail channels pi\` lists the channels that exist in this session's mailbox. If +${channel} is not among them, check its spelling, or make it: ${BYHAND(channel)}. Then ${AGAIN}.`;
   /**
@@ -1409,7 +1413,10 @@ describe("/mailbox: the join line, wired by the extension", () => {
       prepare(h);
       const pending = h.controller.mailbox("pi +a !+b");
       for (let i = 0; i < 8; i++) await h.advance(500);
-      return { h, text: await pending };
+      // This Pi has no dialog here, so each of these notices ends with how a channel is made by hand.
+      const all = (await pending).split("\n");
+      expect(all.at(-1)).toBe(NO_CREATION(["a", "b"]));
+      return { h, text: all.slice(0, -1).join("\n") };
     };
     const OWN = "this session's own agent-mail server, which holds the lock";
     const LIKELY = "this session's own agent-mail server, which most likely holds the lock, though that was not confirmed";
@@ -1561,6 +1568,7 @@ describe("/mailbox: the join line, wired by the extension", () => {
       "why: this extension could not run agent-mail for the step: an internal error of its own (Error, ENOENT)",
       "not checked: agent-mail did not answer afterwards, so whether +fleet, +a took effect is not known; /mail shows the subscriptions once it answers.",
       `next: ${AGAIN}. If it fails the same way, /reload this Pi session.`,
+      NO_CREATION(["a"]),
     ]);
     for (const text of texts) expect(text).not.toContain("secret-text");
     expect(texts[2]).toContain("the last refresh failed: internal error: Error, ENOENT");
@@ -1578,6 +1586,7 @@ describe("/mailbox: the join line, wired by the extension", () => {
       "why: an internal error of this extension while it handled that step (TypeError)",
       "accepted before it, and not read back: dropped +old, +fleet",
       `next: /mail shows the subscriptions as the mailbox has them. Then ${AGAIN}. If it fails the same way, /reload this Pi session.`,
+      NO_CREATION(["a", "b"]),
     ]);
   });
 
@@ -2084,6 +2093,11 @@ describe("/mailbox: the join line, wired by the extension", () => {
     await h2.controller.start("tui");
     await h2.controller.mailbox("pi +new", john(true, "p").ask);
     expect(new Set(dirs(h2))).toEqual(new Set(["/Users/j/Mailbox"]));
+    // doctor exits 1 when it has findings: its mailbox line counts all the same.
+    const findings = world({ doctor: () => ({ ...DOCTOR_TEXT("/m"), code: 1 }) });
+    const h4 = harness(findings.script);
+    await h4.controller.start("tui");
+    expect((await h4.controller.mailbox("pi +new", john(true, "p").ask)).split("\n")[0]).toBe("agent-mail: created +new, with the purpose: p");
     // A long report that was cut after the mailbox line still gives the directory: the line is whole.
     const long = world({ doctor: () => ({ ...ok(`agent-mail doctor: 0 finding(s)\nmailbox /m: marked with .agent-mail-mailbox-v2\n${"direct mail: x\n".repeat(50)}cut he`), truncated: true }) });
     const h3 = harness(long.script);
@@ -2104,6 +2118,14 @@ describe("/mailbox: the join line, wired by the extension", () => {
       () => ({ ...ok(""), code: null, spawnError: "ENOENT" }),
       // A report cut short in the middle of the mailbox line is not used.
       () => ({ ...ok("agent-mail doctor: 0 finding(s)\nmailbox /h/secret-text"), truncated: true }),
+      // A report that names two mailbox directories, or the same one twice, establishes none.
+      () => ok("agent-mail doctor: 0 finding(s)\nmailbox /m: marked with .agent-mail-mailbox-v2\nmailbox /h/secret-text: marked with .agent-mail-mailbox-v2\npaused: no\n"),
+      () => ok("agent-mail doctor: 0 finding(s)\nmailbox /h/secret-text: marked with .agent-mail-mailbox-v2\nmailbox /m: marked with .agent-mail-mailbox-v2\npaused: no\n"),
+      () => ok("agent-mail doctor: 0 finding(s)\nmailbox /m: marked with .agent-mail-mailbox-v2\nmailbox /m: marked with .agent-mail-mailbox-v2\npaused: no\n"),
+      // Nor does a run that did not end as doctor ends: killed, or with a status that is not 0 or 1.
+      () => ({ ...DOCTOR_TEXT("/m"), code: null, signal: "SIGKILL" }),
+      () => ({ ...DOCTOR_TEXT("/m"), code: 2 }),
+      () => ({ ...DOCTOR_TEXT("/m"), code: 4 }),
       // Nor is a line that is not exactly agent-mail's.
       () => ok("agent-mail doctor: 0 finding(s)\nmailbox /h/secret-text: something else\npaused: no\n"),
       () => ok("agent-mail doctor: 0 finding(s)\nmailbox /h/secret\u0000-text: marked with .agent-mail-mailbox-v2\npaused: no\n"),
@@ -2149,6 +2171,13 @@ describe("/mailbox: the join line, wired by the extension", () => {
       () => json({ v: 1, agent_mail: "2.6.0", name: "pi", error: "bad_setting", problem: "--channels is ['other']; the channel name 'other' is reserved" }, 1),
       () => json({ v: 1, agent_mail: "2.6.0", name: "pi", error: "bad_setting", problem: "--channels is ['there']; the channel name 'there' is reserved, and more" }, 1),
       () => json({ v: 1, agent_mail: "2.6.0", name: "pi", error: "reserved_name", problem: "--channels is ['there']; the channel name 'there' is reserved" }, 1),
+      // agent-mail's exact refusal of the name, from a run that did not end as its refusals end (status 1): killed, a usage status, a success.
+      () => ({ ...json({ v: 1, agent_mail: "2.6.0", name: "pi", error: "bad_setting", problem: "--channels is ['there']; the channel name 'there' is reserved" }, 1), code: null, signal: "SIGKILL" }),
+      () => json({ v: 1, agent_mail: "2.6.0", name: "pi", error: "bad_setting", problem: "--channels is ['there']; the channel name 'there' is reserved" }, 2),
+      () => json({ v: 1, agent_mail: "2.6.0", name: "pi", error: "bad_setting", problem: "--channels is ['there']; the channel name 'there' is reserved" }, 0),
+      // A plain answer that calls the channel missing, from a run that was killed or failed.
+      () => ({ ...json(status({ agent_mail: "2.6.0", channels: [{ name: "there", unread: 0, wake: false, write: false, pinned: true, missing: true }] })), code: null, signal: "SIGTERM" }),
+      () => json(status({ agent_mail: "2.6.0", channels: [{ name: "there", unread: 0, wake: false, write: false, pinned: true, missing: true }] }), 3),
       () => {
         throw new Error("/h/secret-text");
       },
@@ -2387,6 +2416,91 @@ describe("/mailbox: the join line, wired by the extension", () => {
       "done before it: dropped +old, +fleet, +new",
       "not done: +there",
     ]);
+  });
+
+  test("before agent-mail 2.6, a line that created a channel is not handed to the agent's server, which takes no directory", async () => {
+    for (const own of [true, null] as const) {
+      const w = world({ version: "2.5.0" });
+      let held = true;
+      const locked: Script = (args) => (held && unpinned(args)[0] === "subscribe" ? HELD(812) : w.script(args));
+      const h = harness(locked);
+      h.setOwn(() => own);
+      await h.controller.start("tui");
+      const pending = h.controller.mailbox("pi ++new", john(true, "p").ask);
+      for (let i = 0; i < 8; i++) await h.advance(500);
+      const lines = (await pending).split("\n");
+      // The session's own server most likely holds the lock. It would wire wherever the session reads at that moment,
+      // so the agent is not asked: no wake, and the notice says to run the line again.
+      expect(h.wakes).toEqual([]);
+      expect(lines.slice(0, 6)).toEqual([
+        "agent-mail: subscribe +fleet failed; the wiring stopped there.",
+        `why: agent-mail exited 4: process 812 holds pi's reader lock${own ? "; this Pi started that process" : ""}`,
+        "agent-mail: created +new, with the purpose: p",
+        "done before it: dropped +old",
+        "not done: +fleet, ++new",
+        `next: this session's own agent-mail server most likely holds pi's reader lock, as it does for some minutes after the agent's last mail call. The agent was not asked to finish this line, because its server cannot be told which mailbox directory to wire in. Wait a few minutes, then ${AGAIN}; what was created exists now, so nothing is asked about it.`,
+      ]);
+      expect(lines.join("\n")).not.toContain("asked of the agent");
+      // Every step that ran named the directory.
+      expect(new Set(dirs(h))).toEqual(new Set(["/m"]));
+      // Later, with the lock free: the channel exists, nothing is asked, and the line is wired.
+      held = false;
+      const j = john();
+      expect((await h.controller.mailbox("pi ++new", j.ask)).split("\n")[0]).toBe("agent-mail: pi joined: +fleet, ++new");
+      expect(j.dialogs).toEqual([]);
+    }
+    // A line that needed no creation is handed over as it always was.
+    const w = world({ version: "2.5.0", extra: ["new"] });
+    const locked: Script = (args) => (unpinned(args)[0] === "subscribe" ? HELD(812) : w.script(args));
+    const h = harness(locked);
+    h.setOwn(() => true);
+    await h.controller.start("tui");
+    const pending = h.controller.mailbox("pi ++new", john().ask);
+    for (let i = 0; i < 8; i++) await h.advance(500);
+    expect(await pending).toContain("asked of the agent: +fleet, ++new (2 calls, through this session's own agent-mail server, which holds the lock)");
+    expect(h.wakes.length).toBe(1);
+  });
+
+  test("where /mailbox can create nothing, every notice of a line that did not join says how a channel is made by hand", async () => {
+    // A Pi with notices and no dialog: another reader holds the lock, so the line stops before it reaches the topic whose channel is missing.
+    const blockedBy = (w: ReturnType<typeof world>): Script => (args) => (unpinned(args)[0] === "unsubscribe" ? HELD(812) : w.script(args));
+    const h = harness(blockedBy(world()));
+    h.setOwn(() => false);
+    await h.controller.start("tui");
+    let pending = h.controller.mailbox("pi ++new !+other");
+    for (let i = 0; i < 8; i++) await h.advance(500);
+    let lines = (await pending).split("\n");
+    expect(lines[0]).toBe("agent-mail: unsubscribe +old failed; the wiring stopped there.");
+    expect(lines.at(-1)).toBe(NO_CREATION(["new", "other"]));
+    // With dialogs, on an agent-mail before 2.5, where nothing is asked or created either.
+    const old = harness(blockedBy(world({ version: "2.4.1" })));
+    old.setOwn(() => false);
+    await old.controller.start("tui");
+    const j = john();
+    pending = old.controller.mailbox("pi ++new !+other", j.ask);
+    for (let i = 0; i < 8; i++) await old.advance(500);
+    lines = (await pending).split("\n");
+    expect(j.dialogs).toEqual([]);
+    expect(lines[0]).toBe("agent-mail: unsubscribe +old failed; the wiring stopped there.");
+    expect(lines.at(-1)).toBe(NO_CREATION(["new", "other"], "that needs agent-mail 2.5.0 or later"));
+    // It is not added to a line that joined, to a notice that names the command already, or to one that changed nothing.
+    const quiet: Array<[ReturnType<typeof world>, string]> = [
+      [world({ extra: ["new"] }), "pi +new"],
+      [world(), "pi +new"],
+      [world(), "nix +new"],
+      [world(), "pi"],
+    ];
+    for (const [w, line] of quiet) {
+      const q = harness(w.script);
+      await q.controller.start("tui");
+      expect(await q.controller.mailbox(line)).not.toContain("/mailbox creates no channel here");
+    }
+    // Nor where /mailbox does create: there the line's own notice says what to do.
+    const able = harness(blockedBy(world()));
+    able.setOwn(() => false);
+    await able.controller.start("tui");
+    pending = able.controller.mailbox("pi +old", john().ask);
+    expect(await pending).not.toContain("/mailbox creates no channel here");
   });
 
   test("mail that already waits wakes the agent once the topics are wired", async () => {
