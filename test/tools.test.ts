@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { classifyCall, GUARD_REASON, guardBash, receiveHint } from "../src/tools.ts";
+import { classifyCall, GUARD_REASON, GUARD_REASON_READER, guardBash, receiveHint } from "../src/tools.ts";
 
 describe("classifyCall", () => {
   const cases: Array<[string, unknown, string | null]> = [
@@ -118,5 +118,15 @@ describe("guardBash", () => {
   test("the reason states agent-mail's rule", () => {
     expect(GUARD_REASON).toContain("never pipe agent-mail read or watch through head, tail, sed or grep");
     expect(GUARD_REASON).toContain("receive tool");
+  });
+
+  test("where the extension reads the mail, the reason names no tool to read with", () => {
+    for (const command of ["agent-mail read pi | head -1", "bash -c 'agent-mail watch pi | grep x'"]) {
+      expect(guardBash(command, 0, true)).toBe(GUARD_REASON_READER);
+    }
+    expect(guardBash("agent-mail pending pi | head -1", 0, true)).toBeNull();
+    expect(GUARD_REASON_READER).toContain("never pipe agent-mail read or watch through head, tail, sed or grep");
+    expect(GUARD_REASON_READER).toContain("call the agent-mail reread tool");
+    expect(GUARD_REASON_READER).not.toMatch(/receive/i);
   });
 });

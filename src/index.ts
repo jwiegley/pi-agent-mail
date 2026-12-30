@@ -194,7 +194,7 @@ export function createAgentMailExtension(options: AgentMailOptions = {}): (pi: E
       }
       const command = (event.input as { command?: unknown } | undefined)?.command;
       if (typeof command !== "string") return undefined;
-      const reason = guardBash(command);
+      const reason = guardBash(command, 0, controller?.reads() ?? false);
       return reason ? { block: true, reason } : undefined;
     });
 

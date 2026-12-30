@@ -1291,9 +1291,11 @@ describe("the extension as the reader (agent-mail 2.6)", () => {
     }
     expect(h.controller.blocks("mcp", { server: "other", tool: "receive" })).toBeNull();
     expect(h.controller.blocks("bash", { command: "ls" })).toBeNull();
+    expect(h.controller.reads()).toBe(true);
     const old = harness(fullScript());
     await old.controller.start("tui");
     expect(old.controller.blocks("mcp", { server: "agent-mail", tool: "receive" })).toBeNull();
+    expect(old.controller.reads()).toBe(false);
   });
 
   test("a doorbell that another session's lock refuses says so, and is started again at the next tick", async () => {
@@ -1302,6 +1304,7 @@ describe("the extension as the reader (agent-mail 2.6)", () => {
     h.bells[0].onExit(4, null);
     expect(await h.controller.command("")).toContain("doorbell: stopped (another session holds pi's reader lock; tried again every 30 s");
     expect(h.controller.blocks("mcp", { server: "agent-mail", tool: "receive" })).toBeNull(); // the extension cannot read now
+    expect(h.controller.reads()).toBe(false);
     await h.advance(30_000);
     expect(h.bells.length).toBe(2);
     expect(await h.controller.command("")).toContain("doorbell: running");

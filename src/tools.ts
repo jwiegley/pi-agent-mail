@@ -20,9 +20,18 @@ const DIRECT_RECEIVE = [
   "mcp__agent_mail_receive",
 ] as const;
 
-export const GUARD_REASON =
+const GUARD_RULE =
   "agent-mail's rule: never pipe agent-mail read or watch through head, tail, sed or grep: what they print is consumed, " +
-  "so whatever the pipe cuts off is lost. Use the agent-mail receive tool, or run the command without that pipe.";
+  "so whatever the pipe cuts off is lost.";
+/** The guard's reason where the agent reads its own mail: a Pi without the reader, or agent-mail before 2.6. */
+export const GUARD_REASON = `${GUARD_RULE} Use the agent-mail receive tool, or run the command without that pipe.`;
+/**
+ * The guard's reason where the extension reads the session's mail: there the agent neither
+ * reads nor watches, so the reason names no tool to read with.
+ */
+export const GUARD_REASON_READER =
+  `${GUARD_RULE} In this Pi session the pi-agent-mail extension reads the mail and puts each delivery into the session, ` +
+  "so run neither agent-mail read nor agent-mail watch here. To see a delivery again, call the agent-mail reread tool.";
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -162,19 +171,21 @@ function cuts(stage: string): boolean {
 /**
  * The reason to block a bash command that pipes agent-mail read or watch into a cutter, else
  * null. It is a text check of the usual spellings, including a shell's -c argument and a
- * heredoc fed to a shell; quoting tricks, aliases and scripts can still hide the pipe.
+ * heredoc fed to a shell; quoting tricks, aliases and scripts can still hide the pipe. With
+ * READER (the extension reads this session's mail) the reason names no tool to read with.
  */
-export function guardBash(command: string, depth = 0): string | null {
+export function guardBash(command: string, depth = 0, reader = false): string | null {
+  const reason = reader ? GUARD_REASON_READER : GUARD_REASON;
   const line = logical(command);
   for (const part of line.split(/\n|;|&&|\|\|/)) {
     const stages = part.split("|");
     for (let s = 0; s < stages.length - 1; s++) {
-      if (runsReadOrWatch(stages[s]) && stages.slice(s + 1).some(cuts)) return GUARD_REASON;
+      if (runsReadOrWatch(stages[s]) && stages.slice(s + 1).some(cuts)) return reason;
     }
   }
   if (depth < 2) {
     for (const inner of line.matchAll(SHELL_C)) {
-      if (guardBash(inner[2], depth + 1)) return GUARD_REASON;
+      if (guardBash(inner[2], depth + 1, reader)) return reason;
     }
   }
   return null;

@@ -5,7 +5,7 @@ import { join } from "node:path";
 
 import { createAgentMailExtension, NAME_ENTRY, optionsFromEnv } from "../src/index.ts";
 import { RECEIVE_BLOCKED } from "../src/controller.ts";
-import { GUARD_REASON } from "../src/tools.ts";
+import { GUARD_REASON, GUARD_REASON_READER } from "../src/tools.ts";
 import { literal, nothingMatches, privateCopy } from "./processes.ts";
 
 const FAKE = privateCopy(join(import.meta.dir, "fixtures", "fake-agent-mail.sh"));
@@ -542,6 +542,10 @@ describe("the extension as the reader, end to end against a fake agent-mail 2.6"
     ]);
     expect(f.emit("tool_call", { toolName: "mcp", input: { server: "agent-mail", tool: "send", args: {} } }, c.ctx)).toEqual([undefined]);
     expect(f.emit("tool_call", { toolName: "read", input: { path: "x" } }, c.ctx)).toEqual([undefined]);
+    // The bash guard's reason names no receive tool here: the agent does not read in this session.
+    expect(f.emit("tool_call", { toolName: "bash", input: { command: "agent-mail read pi | head -1" } }, c.ctx)).toEqual([
+      { block: true, reason: GUARD_REASON_READER },
+    ]);
     f.emit("session_shutdown", { reason: "quit" }, c.ctx);
     await until(noDoorbellLeft);
     expect(f.emit("tool_call", { toolName: "mcp", input: { server: "agent-mail", tool: "receive" } }, c.ctx)).toEqual([undefined]);

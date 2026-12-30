@@ -816,10 +816,16 @@ export class Controller {
    * receive is never needed, and it is stopped before it reaches the MCP server.
    */
   blocks(toolName: string, args: unknown): string | null {
-    // While another holder keeps the lock from the doorbell (a server older than 2.6 that this
-    // session still runs, say), the extension cannot read, so the model's receive is let through.
-    if (this.stopped || !this.native || this.mode !== "full" || this.bellRefused) return null;
-    return classifyCall(toolName, args) === "receive" ? RECEIVE_BLOCKED : null;
+    return this.reads() && classifyCall(toolName, args) === "receive" ? RECEIVE_BLOCKED : null;
+  }
+
+  /**
+   * True while the extension is this session's reader, so the agent itself reads nothing. While
+   * another holder keeps the lock from the doorbell (a server older than 2.6 that this session
+   * still runs, say), the extension cannot read, and the agent's own receive is let through.
+   */
+  reads(): boolean {
+    return !this.stopped && this.native && this.mode === "full" && !this.bellRefused;
   }
 
   /** Send the notice. A failure leaves the wake deferred, to be tried again at the next check. */

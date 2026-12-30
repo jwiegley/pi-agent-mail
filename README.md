@@ -100,7 +100,7 @@ In both:
 ## How it works with the MCP tools
 
 - It watches the agent's agent-mail calls, through the `mcp` proxy, the `mcp__agent_mail` namespace tool, or any prefixed direct tool, and refreshes the light after `reread`, `subscribe`, `unsubscribe` and `send` (and `receive`, before 2.6.0).
-- It blocks a bash command that pipes `agent-mail read` or `agent-mail watch` into `head`, `tail`, `sed` or `grep`, agent-mail's rule, because what they print is consumed and whatever the pipe cuts off is lost. This guard runs in every mode. It is a text check of the usual spellings, a shell's `-c` argument and a heredoc fed to a shell included; quoting tricks, aliases and scripts can still hide the pipe.
+- It blocks a bash command that pipes `agent-mail read` or `agent-mail watch` into `head`, `tail`, `sed` or `grep`, agent-mail's rule, because what they print is consumed and whatever the pipe cuts off is lost. This guard runs in every mode. Where the extension reads the mail, its reason names no tool to read with and points to `reread`. It is a text check of the usual spellings, a shell's `-c` argument and a heredoc fed to a shell included; quoting tricks, aliases and scripts can still hide the pipe.
 - Every agent-mail run gets the environment that nix-config's managed MCP transport gives the server, plus `PATH`: the platform baseline and the session identity names. So the light, the deliveries and the server's `send` use the same name and mailbox.
 
 ## Requirements

@@ -402,6 +402,7 @@ def native_run(program, adapter):
         end = pi.wait(tool_end("bash"), "the guarded bash call")
         ok(end.get("isError") is True, "the piped read was not blocked")
         ok("never pipe agent-mail read or watch" in result_text(end), f"the block gave no reason: {result_text(end)}")
+        ok("receive" not in result_text(end).lower() and "reread" in result_text(end), f"the guard names a tool to read with: {result_text(end)}")
         pi.wait(settled, "the guard turn to settle")
 
         pi.prompt("mail-2", "/mail")
