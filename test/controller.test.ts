@@ -1165,6 +1165,73 @@ describe("/mailbox: the join line, wired by the extension", () => {
   const HELD = (pid: number, session = "") => said(`agent-mail: another reader of pi holds its lock (${pid}@hera${session}); if that is your MCP server, use its receive and subscribe tools\n`, 4);
   const RUNTIME = "agent-mail keeps its lock files in its runtime directory (`$AGENT_MAIL_RUNTIME_DIR`, else `/tmp/agent-mail-<your uid>`): it must be a directory of yours with mode 0700, and the files in it yours";
 
+  test("a traceback shows nothing of its exception's message, however the message is laid out, on either side of agent-mail 2.6", async () => {
+    const SECRET = "hunter2-sk-ant-0123456789abcdefghij";
+    const TRACE = `Traceback (most recent call last):\n  File "/nix/store/x/bin/agent-mail", line 9459, in <module>\n    sys.exit(main(sys.argv[1:]))\n             ~~~~^^^^^^^^^^^^^^^\n`;
+    const cases: Array<[string, string]> = [
+      // A message of several lines: its last line is no "Class: message", and is not read as one.
+      [`${TRACE}ValueError: bad value\nfirst line of the value\n${SECRET}\n`, "an internal error of agent-mail (ValueError)"],
+      [`${TRACE}ValueError: bad value\n${SECRET}: and more\n`, "an internal error of agent-mail (ValueError)"],
+      [`${TRACE}json.decoder.JSONDecodeError: Expecting value: ${SECRET}\n`, "an internal error of agent-mail (JSONDecodeError)"],
+      // A class that is not on the list is not named, whatever it looks like.
+      [`${TRACE}${SECRET}\n`, "an internal error of agent-mail"],
+      [`${TRACE}Hunter2Secret: ${SECRET}\n`, "an internal error of agent-mail"],
+      [`${TRACE}Hunter2Secret\n`, "an internal error of agent-mail"],
+      // A chained traceback, and a line under agent-mail's own name after it: still a crash, and the listed class alone.
+      [`${TRACE}KeyError: '${SECRET}'\n\nDuring handling of the above exception, another exception occurred:\n\n${TRACE}OSError: [Errno 13] Permission denied: '/h/${SECRET}'\nagent-mail: there is no channel +a; ${SECRET}\n`, "an internal error of agent-mail (OSError)"],
+      // An indented line that starts like a class is a line of source or of a message, not the exception's.
+      [`${TRACE}    ValueError: ${SECRET}\n${SECRET}\n`, "an internal error of agent-mail"],
+    ];
+    for (const version of ["2.5.0", "2.6.0"]) {
+      for (const [stderr, why] of cases) {
+        const h = harness(keeping(refuse("a", said(stderr)), version));
+        await h.controller.start("tui");
+        const text = await h.controller.mailbox("pi +a");
+        expect(text.split("\n").slice(0, 2)).toEqual(["agent-mail: subscribe +a failed; the wiring stopped there.", `why: agent-mail exited 1: ${why}`]);
+        expect(text).toContain(`next: ${DOCTOR}. Put that right, then ${AGAIN}.`);
+        expect(text).not.toContain(SECRET);
+        expect(text).not.toContain("Hunter2");
+        expect(text).not.toContain("/h/");
+      }
+    }
+  });
+
+  test("a word in the place of a signal, an errno code, an option or a refusal's code is shown only when it is one", async () => {
+    const SECRET = "SIGhunter2";
+    const cases: Array<[RunResult, string]> = [
+      [{ ...ok("", 0), code: null, signal: SECRET }, "why: agent-mail exited on a signal: it gave no reason"],
+      [{ ...ok("", 0), code: null, spawnError: "EHUNTER2" }, "why: agent-mail could not run (the program could not be started)"],
+      [said("agent-mail: error: unrecognized arguments: --hunter2 x\n", 2), "why: agent-mail exited 2: this agent-mail does not know an option that it was given"],
+      [said("agent-mail: error: unrecognized arguments: hunter2\n", 2), "why: agent-mail exited 2: this agent-mail does not know an option that it was given"],
+    ];
+    for (const [result, why] of cases) {
+      const h = harness(keeping(refuse("a", result), "2.6.0"));
+      await h.controller.start("tui");
+      const pending = h.controller.mailbox("pi +a");
+      for (let i = 0; i < 8; i++) await h.advance(500);
+      const text = await pending;
+      expect(text.split("\n")[1]).toBe(why);
+      expect(text.toLowerCase()).not.toContain("hunter2");
+    }
+    // A refusal's code that agent-mail does not have is not turned into words.
+    const h = harness(() => json({ v: 1, agent_mail: "2.6.0", name: "pi", error: "hunter2_code", problem: "hunter2 text" }, 1));
+    await h.controller.start("tui");
+    const texts = [await h.controller.command(""), ...h.statuses.map((text) => text ?? "")];
+    expect(texts[0]).toContain("agent-mail: pi: a refusal\n");
+    for (const text of texts) expect(text).not.toContain("hunter2");
+    // An exception of the extension's own, with a name and a code of its own making.
+    let broken = false;
+    const own = harness((args) => {
+      if (broken) throw Object.assign(new Error("x"), { name: "Hunter2Error", code: "EHUNTER2" });
+      return fullScript()(args);
+    });
+    await own.controller.start("tui");
+    broken = true;
+    const text = await own.controller.mailbox("pi +a");
+    expect(text).toContain("an internal error of its own (an error)");
+    expect(text.toLowerCase()).not.toContain("hunter2");
+  });
+
   test("the next step follows how the step failed", async () => {
     const VERSIONS = "/reload this Pi session, and restart it if /mail still names the old agent-mail version";
     const cases: Array<[RunResult, string, string]> = [
@@ -1192,7 +1259,7 @@ describe("/mailbox: the join line, wired by the extension", () => {
       [{ ...ok("", 0), code: null, spawnError: "ELOOP" }, "why: agent-mail could not run (ELOOP)", "next: /reload this Pi session"],
       // Anything but an errno code in that place is not shown: an error's own text names the program's path.
       [{ ...ok("", 0), code: null, spawnError: "spawn /h/secret-text/bin/agent-mail ENOENT" }, "why: agent-mail could not run (the program could not be started)", "next: /reload this Pi session"],
-      [{ ...ok("", 0), code: null, signal: "SIGKILL" }, "why: agent-mail exited SIGKILL: it gave no reason", `next: ${DOCTOR}.`],
+      [{ ...ok("", 0), code: null, signal: "SIGKILL" }, "why: agent-mail exited on SIGKILL: it gave no reason", `next: ${DOCTOR}.`],
       [{ ...ok("", 0), code: null, timedOut: true }, "why: agent-mail did not answer within 10 s", `next: wait a moment, then ${AGAIN}. A step waits while this session's own agent-mail has pi's mail in hand (a delivery that Pi has not taken yet). If it fails the same way, ${DOCTOR}.`],
     ];
     for (const [result, why, next] of cases) {
@@ -1214,19 +1281,19 @@ describe("/mailbox: the join line, wired by the extension", () => {
       [
         HELD(7, " session 99"),
         true,
-        "why: agent-mail exited 4: process 7 on hera holds pi's reader lock, for the session of process 99; this Pi started that process",
+        "why: agent-mail exited 4: process 7 holds pi's reader lock, for the session of process 99; this Pi started that process",
         `next: the holder is this session's own agent-mail server or doorbell, most likely left from before a switch: ${RELOAD}. Then ${AGAIN}.`,
       ],
       [
         HELD(7),
         false,
-        "why: agent-mail exited 4: process 7 on hera holds pi's reader lock; that process does not descend from this Pi",
+        "why: agent-mail exited 4: process 7 holds pi's reader lock; that process does not descend from this Pi",
         `next: ${PS(7)}. It does not descend from this Pi process, so it is ${OTHER("pi")}: stop that one. Then ${AGAIN}.`,
       ],
       [
         HELD(7),
         null,
-        "why: agent-mail exited 4: process 7 on hera holds pi's reader lock",
+        "why: agent-mail exited 4: process 7 holds pi's reader lock",
         `next: ${PS(7)}. Whose it is could not be established here. If it is this session's own agent-mail server or doorbell, ${RELOAD}. If it is ${OTHER("pi")}, stop that one. Then ${AGAIN}.`,
       ],
       // A lock whose line names no process: nothing is asked of the process table, and nothing is asserted.
@@ -1339,7 +1406,7 @@ describe("/mailbox: the join line, wired by the extension", () => {
     const SHOWN = `${PS(812)}: if it is another reader of pi (an \`agent-mail read\` or \`watch\` in a shell, or a second session with this name), nothing here can wire the line until that one is stopped.`;
     // Every notice starts with the operation that failed, why, and what the mailbox has of the steps before it.
     const HEAD = (why: string) => ["agent-mail: subscribe +a failed; the wiring stopped there.", `why: agent-mail exited 4: ${why}`, "done before it: dropped +old, +fleet"];
-    const MINE = HEAD("process 812 on hera holds pi's reader lock; this Pi started that process");
+    const MINE = HEAD("process 812 holds pi's reader lock; this Pi started that process");
     // Neither of the two steps that are left is in the mailbox yet.
     const OPEN = "not in effect yet: +a, !+b";
 
@@ -1368,7 +1435,7 @@ describe("/mailbox: the join line, wired by the extension", () => {
     // The holder does not descend from this Pi: it is another reader, which no call of the agent's can pass. Nothing is asked.
     const other = await join((h) => h.setOwn(() => false));
     expect(other.text.split("\n").slice(0, 5)).toEqual([
-      ...HEAD("process 812 on hera holds pi's reader lock; that process does not descend from this Pi"),
+      ...HEAD("process 812 holds pi's reader lock; that process does not descend from this Pi"),
       "not done: +a, !+b",
       `next: ${PS(812)}. It does not descend from this Pi process, so it is ${OTHER("pi")}: stop that one. Then ${AGAIN}.`,
     ]);
@@ -1377,7 +1444,7 @@ describe("/mailbox: the join line, wired by the extension", () => {
     // Whose the holder is could not be told: the agent is asked, and the notice claims no more than that.
     const unknown = await join(() => {});
     expect(unknown.text.split("\n")).toEqual([
-      ...HEAD("process 812 on hera holds pi's reader lock"),
+      ...HEAD("process 812 holds pi's reader lock"),
       `asked of the agent: +a, !+b (2 calls, through ${LIKELY}); its answer says what each call did, and /mail shows the result.`,
       OPEN,
       SHOWN,
@@ -1515,7 +1582,7 @@ describe("/mailbox: the join line, wired by the extension", () => {
     // The mailbox already shows ++fleet and +kept as the line asks; both are asked of the agent all the same.
     expect(text.split("\n").slice(0, 6)).toEqual([
       "agent-mail: subscribe +fleet failed; the wiring stopped there.",
-      "why: agent-mail exited 4: process 812 on hera holds pi's reader lock; this Pi started that process",
+      "why: agent-mail exited 4: process 812 holds pi's reader lock; this Pi started that process",
       "done before it: dropped +old",
       "asked of the agent: ++fleet, +kept, +a (3 calls, through this session's own agent-mail server, which holds the lock); its answer says what each call did, and /mail shows the result.",
       // The calls are one thing and what the mailbox has another: the notice says both.
@@ -2039,8 +2106,10 @@ describe("/mailbox NAME for a session whose title gives no name", () => {
 
   test("a name that another session on this host reads is refused, and nothing is bound", async () => {
     for (const by of ["lock", "doorbell"]) {
-      const why = by === "lock" ? "another session reads nix-config's mail on this host: its reader lock is held by 812@hera" : "another session on this host runs a doorbell for nix-config (started by process 812)";
-      const { h, state } = nameless(RESERVED, (name) => taken(name, by, why));
+      const said = by === "lock" ? "another session reads nix-config's mail on this host: its reader lock is held by 812@hera" : "another session on this host runs a doorbell for nix-config (started by process 812)";
+      // The lock's holder is shown by its process id; the host in its line is not repeated.
+      const why = by === "lock" ? "another session reads nix-config's mail on this host: process 812 holds the reader lock" : said;
+      const { h, state } = nameless(RESERVED, (name) => taken(name, by, said));
       await h.controller.start("tui");
       const text = await h.controller.mailbox("nix-config +a");
       expect(text).toBe(`agent-mail: nix-config is in use: ${why}. Nothing was changed; give this session another name.`);

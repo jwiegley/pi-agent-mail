@@ -5,7 +5,7 @@
 
 import { type ChildProcess, execFile, spawn } from "node:child_process";
 
-import { type HandoverHead, parseHandoverHead } from "./contract.ts";
+import { errnoCode, errorWords, type HandoverHead, parseHandoverHead } from "./contract.ts";
 
 export const RUN_TIMEOUT_MS = 10_000;
 export const RUN_MAX_BYTES = 65_536;
@@ -68,8 +68,8 @@ export interface RunResult {
   truncated: boolean;
   aborted: boolean;
   /**
-   * When agent-mail could not be started: the errno code of the failure (ENOENT, EACCES), or
-   * "unknown". Never the error's message, which names the program's path.
+   * When agent-mail could not be started: the errno code of the failure (ENOENT, EACCES) when it
+   * is one of a fixed list, or "unknown". Never the error's message, which names the program's path.
    */
   spawnError: string | null;
 }
@@ -94,8 +94,7 @@ function launch(bin: string, args: readonly string[], env: NodeJS.ProcessEnv | u
 
 /** The errno code of a failed start, or "unknown" (see RunResult.spawnError). */
 function spawnCode(error: unknown): string {
-  const code = (error as { code?: unknown } | null | undefined)?.code;
-  return typeof code === "string" && /^E[A-Z0-9]{1,20}$/.test(code) ? code : "unknown";
+  return errnoCode(error) ?? "unknown";
 }
 
 function signalGroup(child: ChildProcess, signal: NodeJS.Signals): void {
@@ -403,7 +402,7 @@ export function handoverAgentMail(bin: string, args: readonly string[], opts: Ha
         }
         const parsed = parseHandoverHead(data.subarray(0, end).toString("utf8"));
         if (parsed.kind !== "ok") {
-          fail({}, parsed.kind === "error" ? `${parsed.error.replace(/_/g, " ")}: ${parsed.problem}` : `agent-mail's answer was not understood (${parsed.reason})`);
+          fail({}, parsed.kind === "error" ? `${errorWords(parsed.error)}: ${parsed.problem}` : `agent-mail's answer was not understood (${parsed.reason})`);
           return;
         }
         if (parsed.head.bytes > maxBytes) {

@@ -152,12 +152,13 @@ describe.skipIf(!NATIVE)("agent-mail 2.6 as the extension's reader, for real", (
     expect(foreign.status).toBe(4);
     expect(foreign.stderr).toContain("holds its lock");
     const asked = spawnSync(PROGRAM as string, ["taken", "reader", "--parent", "1"], { env: env(), encoding: "utf8" });
-    // agent-mail's own words for it are in the form the extension shows as they are: the holder is the doorbell this test started.
+    // agent-mail names the holder as "PID@HOST session PID": the extension keeps the two process ids, and not the host.
+    expect(asked.stdout).toMatch(new RegExp(`its reader lock is held by [0-9]+@[a-z0-9.-]+ session ${process.pid}"`));
     expect(parseTaken(asked.stdout)).toEqual({
       kind: "taken",
       name: "reader",
       by: "lock",
-      why: expect.stringMatching(new RegExp(`^another session reads reader's mail on this host: its reader lock is held by [0-9]+@[a-z0-9.-]+ session ${process.pid}$`)),
+      why: expect.stringMatching(new RegExp(`^another session reads reader's mail on this host: process [0-9]+, for the session of process ${process.pid}, holds the reader lock$`)),
     });
     const own = spawnSync(PROGRAM as string, ["taken", "reader", "--parent", String(process.pid)], { env: env(), encoding: "utf8" });
     expect(parseTaken(own.stdout)).toEqual({ kind: "free", name: "reader" });
@@ -247,7 +248,8 @@ describe.skipIf(!NATIVE)("agent-mail 2.6 as the extension's reader, for real", (
     expect(await kind(["subscribe", "joiner", "Wired", ...mine])).toEqual({ kind: "invalid_channel" });
     expect(await kind(["unsubscribe", "joiner", "wired", ...mine], { AGENT_MAIL_CHANNELS: "wired" })).toEqual({ kind: "pinned" });
     expect(await kind(["subscribe", "joiner", "wired", "--session", "1"])).toEqual({ kind: "not_session" });
-    expect(await kind(["subscribe", "joiner", "wired", "--no-such-option"])).toEqual({ kind: "unknown_option", option: "--no-such-option" });
+    // An option is named only when it is one the extension passes; any other word in its place is not repeated.
+    expect(await kind(["subscribe", "joiner", "wired", "--no-such-option"])).toEqual({ kind: "unknown_option", option: null });
     expect(await kind(["subscribe", "joiner", "wired", ...mine], { AGENT_MAIL_DIR: join(root, "no-such-mailbox") })).toEqual({ kind: "mailbox", what: "missing" });
     expect(await kind(["subscribe", "joiner", "wired", ...mine], { AGENT_MAIL_DIR: join(root, "home") })).toEqual({ kind: "mailbox", what: "not_mailbox" });
 

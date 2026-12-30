@@ -51,7 +51,12 @@ descends from this Pi process, or it does not. When that cannot be told, the not
 file that cannot be opened is reported as a fault of the file, not as another reader. What was
 done is listed as the mailbox has it: a channel pinned in agent-mail's settings keeps its wakes
 whatever the line asks, and the notice shows it so. Of an exception, and of a program that could
-not be started, only the class and the errno code are shown, never the message, which names paths. A
+not be started, only the class and the errno code are shown, never the message, which names paths;
+and each word shown in such a place (an exception's class, an errno code, a signal, an option, a
+refusal's code) is shown only when it stands on a fixed list in `src/contract.ts`, since a pattern
+that fits a class name also fits a value. A Python traceback is a crash whatever else was written,
+and of it only a listed class at the start of an unindented line is named. A lock's holder is
+named by its process ids, never by the host in its line. A
 step whose run throws is reported like any failed step, with the step, what was wired and what to
 do. Before agent-mail 2.6, every step that is left goes to the agent, the ones the mailbox already
 shows among them: a subscribe is what records a subscription, whatever a pin shows meanwhile. For

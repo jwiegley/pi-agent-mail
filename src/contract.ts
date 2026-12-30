@@ -97,20 +97,65 @@ export function cleanText(text: string, max: number): string {
   return plain.length <= max ? plain : `${plain.slice(0, max - 1)}…`;
 }
 
+// Words that are shown as they are come from these fixed lists and from nowhere else: a pattern
+// that merely looks like a class name, an errno code or an option also fits a value.
+const PYTHON_ERRORS: ReadonlySet<string> = new Set(
+  (
+    "ArithmeticError AssertionError AttributeError BlockingIOError BrokenPipeError BufferError ChildProcessError ConnectionError " +
+    "EOFError Exception FileExistsError FileNotFoundError IOError ImportError IndexError InterruptedError IsADirectoryError " +
+    "JSONDecodeError KeyError KeyboardInterrupt LookupError MemoryError ModuleNotFoundError NameError NotADirectoryError " +
+    "NotImplementedError OSError OverflowError PermissionError ProcessLookupError RecursionError RuntimeError StopIteration " +
+    "SystemExit TimeoutError TypeError UnboundLocalError UnicodeDecodeError UnicodeEncodeError UnicodeError ValueError ZeroDivisionError"
+  ).split(" "),
+);
+const JS_ERRORS: ReadonlySet<string> = new Set(["Error", "TypeError", "RangeError", "ReferenceError", "SyntaxError", "EvalError", "URIError", "AggregateError", "AbortError", "SystemError"]);
+const ERRNO_CODES: ReadonlySet<string> = new Set(
+  "E2BIG EACCES EAGAIN EBADF EBUSY ECHILD EEXIST EFAULT EINTR EINVAL EIO EISDIR ELOOP EMFILE ENAMETOOLONG ENFILE ENOENT ENOEXEC ENOMEM ENOSPC ENOTDIR ENXIO EPERM EPIPE EROFS ESRCH ETIMEDOUT ETXTBSY".split(" "),
+);
+const OPTIONS: ReadonlySet<string> = new Set(["--session", "--wake", "--no-wake", "--write", "--no-write", "--parent", "--handover", "--hold", "--format", "--max-bytes", "--forever", "--doorbell"]);
+const STRERRORS = "Permission denied|Operation not permitted|No such file or directory|Is a directory|Not a directory|Input/output error|Too many levels of symbolic links|File name too long";
+
+const SIGNALS: ReadonlySet<string> = new Set("SIGABRT SIGALRM SIGBUS SIGFPE SIGHUP SIGILL SIGINT SIGKILL SIGPIPE SIGQUIT SIGSEGV SIGTERM SIGTRAP SIGUSR1 SIGUSR2 SIGXCPU SIGXFSZ".split(" "));
+// The refusal codes of agent-mail that can reach this extension.
+const ERROR_CODES: ReadonlySet<string> = new Set(
+  (
+    "bad_argument bad_config bad_setting internal_error invalid_name mailbox_missing mailbox_unreadable mailbox_unwritable no_identity " +
+    "no_such_channel not_mailbox not_reader output_failed pinned reserved_name too_many_subscriptions unsafe_mailbox unsafe_runtime_dir"
+  ).split(" "),
+);
+
+/** SIGNAL as it may be shown: its name when it is a signal's, else "a signal". */
+export function signalName(signal: string | null | undefined): string {
+  return typeof signal === "string" && SIGNALS.has(signal) ? signal : "a signal";
+}
+
+/** A refusal's code in words ("mailbox missing") when it is one of agent-mail's, else "a refusal". */
+export function errorWords(code: string): string {
+  return ERROR_CODES.has(code) ? code.replace(/_/g, " ") : "a refusal";
+}
+
+/** The errno code of ERROR when it is one of the codes this extension names, else null. Never anything else of the error. */
+export function errnoCode(error: unknown): string | null {
+  const code = (error as { code?: unknown } | null | undefined)?.code;
+  return typeof code === "string" && ERRNO_CODES.has(code) ? code : null;
+}
+
 const NAME_PART = "[a-z0-9](?:[a-z0-9.]|-(?!-)){0,63}";
 const SOURCE_PART = "(?:--name|AGENT_MAIL_NAME|AGENTDECK_TITLE|AGENTDECK_IDENTITY_FILE|AGENTDECK_INSTANCE_ID)";
-const HOLDER_PART = "[0-9]{1,10}@[a-z0-9][a-z0-9.-]{0,62}(?: session [0-9]{1,10})?";
+// A lock's holder, "PID@HOST" with an optional session: the process ids are kept, the host never
+// is (the lock is this host's own, and a host's place also fits any other word).
+const HOLDER_PART = "([0-9]{1,10})@[a-z0-9][a-z0-9.-]{0,62}(?: session ([0-9]{1,10}))?";
 // The refusals agent-mail writes whose every variable part is a name, a source of a name or an
 // exception's class: these, and no others, are shown in agent-mail's own words.
 const SAFE_PROBLEMS = [
   /^no source names this session$/,
   new RegExp(`^(?:${SOURCE_PART} gives a name that binds nothing: )?the (?:mailbox|channel|sender) name '${NAME_PART}' is reserved$`),
-  /^AGENTDECK_IDENTITY_FILE (?:has no '- title:' line|is not a regular file of ours|cannot be read \([A-Za-z][A-Za-z ,'-]{0,80}\))$/,
+  new RegExp(`^AGENTDECK_IDENTITY_FILE (?:has no '- title:' line|is not a regular file of ours|cannot be read \\((?:${STRERRORS})\\))$`),
   /^agent-mail has no session name: set AGENT_MAIL_NAME or start the server with --name; agent-deck sessions get one automatically$/,
-  new RegExp(`^another reader of ${NAME_PART} holds its lock \\(${HOLDER_PART}\\); if that is your MCP server, use its receive and subscribe tools, and run agent-mail watch ${NAME_PART} --doorbell to be woken$`),
   new RegExp(`^another agent-mail process of this session is reading ${NAME_PART}'s mail; try again shortly$`),
-  /^[A-Za-z_][A-Za-z0-9_.]{0,80}; see the agent-mail log$/,
 ];
+// internal_error names the exception's class: shown when it is one of PYTHON_ERRORS.
+const INTERNAL_RE = /^([A-Za-z]{1,40}); see the agent-mail log$/;
 const NOT_SHOWN = "agent-mail's own words are not shown here";
 const DOCTOR_SAYS = `${NOT_SHOWN}; \`agent-mail doctor\` in a shell says them`;
 const PROBLEM_KINDS: Record<string, string> = {
@@ -139,32 +184,41 @@ const PROBLEM_KINDS: Record<string, string> = {
 export function safeProblem(code: string, text: string): string {
   const plain = cleanText(text, MAX_PROBLEM);
   if (SAFE_PROBLEMS.some((form) => form.test(plain))) return plain;
+  const internal = INTERNAL_RE.exec(plain);
+  if (internal && PYTHON_ERRORS.has(internal[1] as string)) return plain;
   return PROBLEM_KINDS[code] ?? `a refusal of a kind this extension does not know (${NOT_SHOWN})`;
 }
 
 /** What `agent-mail taken` says uses NAME, shown in its own words only in the forms it is known to write (see safeProblem). */
 function safeTaken(by: "lock" | "doorbell" | "host", name: string, text: string): string {
+  // A peer's host stands in the "host" form: it is a host name by its grammar, at most 64 characters.
   const plain = cleanText(text, MAX_PROBLEM);
   const n = name.replace(/[.]/g, "\\.");
-  const [form, otherwise] = {
-    lock: [`^another session reads ${n}'s mail on this host: its reader lock is held by ${HOLDER_PART}$`, `another session reads ${name}'s mail on this host: it holds the reader lock`],
+  if (by === "lock") {
+    const holder = new RegExp(`^another session reads ${n}'s mail on this host: its reader lock is held by ${HOLDER_PART}$`).exec(plain);
+    const who = holder === null ? "it" : `process ${holder[1]}${holder[2] === undefined ? "" : `, for the session of process ${holder[2]},`}`;
+    return `another session reads ${name}'s mail on this host: ${who} holds the reader lock`;
+  }
+  const forms: Record<"doorbell" | "host", [string, string]> = {
     doorbell: [`^another session on this host runs a doorbell for ${n} \\(started by process [0-9]{1,10}\\)$`, `another session on this host runs a doorbell for ${name}`],
     host: [
       `^another reader of ${n} may be active on [A-Za-z0-9][A-Za-z0-9._-]{0,63}: it published its subscriptions there at [0-9]{8}T[0-9]{6}(?:\\.[0-9]{6})?Z$`,
       `another reader of ${name} may be active on another host, which published ${name}'s member record`,
     ],
-  }[by] as [string, string];
+  };
+  const [form, otherwise] = forms[by];
   return new RegExp(form).test(plain) ? plain : otherwise;
 }
 
 /**
- * An exception as far as it may be shown: its class and its errno code, never its message, which
- * can hold a path, a command line or a value.
+ * An exception as far as it may be shown: its class and its errno code, each only when it is one
+ * of a fixed list (JS_ERRORS, ERRNO_CODES). Never its message, which can hold a path, a command
+ * line or a value, and never a name or a code that the lists do not hold.
  */
 export function errorKind(error: unknown): string {
-  const name = error instanceof Error && /^[A-Za-z_][A-Za-z0-9_]{0,40}$/.test(error.name) ? error.name : "an error";
-  const code = (error as { code?: unknown } | null | undefined)?.code;
-  return typeof code === "string" && /^E[A-Z0-9]{1,20}$/.test(code) ? `${name}, ${code}` : name;
+  const name = error instanceof Error && JS_ERRORS.has(error.name) ? error.name : "an error";
+  const code = errnoCode(error);
+  return code === null ? name : `${name}, ${code}`;
 }
 
 class Refused extends Error {}
@@ -390,19 +444,20 @@ export type Refusal =
   | { kind: "too_many"; have: number; most: number }
   /** agent-mail could not open the name's reader lock file at all: a fault of the file, and no sign of another reader. */
   | { kind: "lock_file" }
-  /** Another process holds the name's reader lock; PID and HOST when the lock's line names them. */
-  | { kind: "lock_held"; pid: number | null; host: string | null; session: number | null }
+  /** Another process holds the name's reader lock; PID and its SESSION when the lock's line names them. Never the line's host. */
+  | { kind: "lock_held"; pid: number | null; session: number | null }
   /** A process of this same session has the name's turn: it reads or writes the mail just now. */
   | { kind: "busy" }
   | { kind: "turn_lock" }
   | { kind: "not_session" }
-  | { kind: "unknown_option"; option: string }
+  /** OPTION when it is one this extension passes (OPTIONS), else null. */
+  | { kind: "unknown_option"; option: string | null }
   | { kind: "mailbox"; what: "missing" | "unreadable" | "unwritable" | "not_mailbox" | "unsafe" }
   | { kind: "settings" }
   | { kind: "runtime_dir" }
   | { kind: "output" }
-  /** A Python traceback: the exception's class and nothing of its text. */
-  | { kind: "crash"; error: string }
+  /** A Python traceback: the exception's class when it is one of PYTHON_ERRORS, else null. Nothing of its text. */
+  | { kind: "crash"; error: string | null }
   | { kind: "silent" }
   | { kind: "unrecognized" };
 
@@ -416,16 +471,23 @@ function literal(text: string): string {
  * about any other name or channel is not recognized.
  */
 export function parseRefusal(stderr: string, name: string, channel: string): Refusal {
-  const lines = stderr
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line !== "");
+  const raw = stderr.split(/\r?\n/);
+  const lines = raw.map((line) => line.trim()).filter((line) => line !== "");
   if (lines.length === 0) return { kind: "silent" };
-  const own = lines.filter((line) => line.startsWith("agent-mail: ")).pop();
-  if (own === undefined) {
-    const crash = lines[0] === "Traceback (most recent call last):" ? /^([A-Za-z_][A-Za-z0-9_.]{0,80})(?::|$)/.exec(lines[lines.length - 1] as string) : null;
-    return crash ? { kind: "crash", error: crash[1] as string } : { kind: "unrecognized" };
+  // A traceback is a crash, whatever else stands on standard error. An exception's message can
+  // span lines and hold anything, so no line is trusted to be "Class: message": the class is
+  // named only when an unindented line starts with a class from PYTHON_ERRORS, and then that
+  // listed word alone is kept.
+  if (raw.some((line) => line.trimEnd() === "Traceback (most recent call last):")) {
+    let error: string | null = null;
+    for (const line of raw) {
+      const head = /^(?:[A-Za-z_][A-Za-z0-9_]{0,40}\.){0,4}([A-Za-z]{1,40})(?::|$)/.exec(line);
+      if (head && PYTHON_ERRORS.has(head[1] as string)) error = head[1] as string;
+    }
+    return { kind: "crash", error };
   }
+  const own = lines.filter((line) => line.startsWith("agent-mail: ")).pop();
+  if (own === undefined) return { kind: "unrecognized" };
   const text = own.replace(/^agent-mail: (?:error: )?/, "");
   const [n, c] = [literal(name), literal(channel)];
   const is = (pattern: string): RegExpExecArray | null => new RegExp(pattern).exec(text);
@@ -436,16 +498,17 @@ export function parseRefusal(stderr: string, name: string, channel: string): Ref
   if (is("^invalid channel name ")) return { kind: "invalid_channel" };
   if (is(`^\\+${c} is pinned in the settings, `)) return { kind: "pinned" };
   if ((m = is(`^${n} already has ([0-9]{1,4}) subscriptions; at most ([0-9]{1,4})$`))) return { kind: "too_many", have: Number(m[1]), most: Number(m[2]) };
-  if ((m = is(`^another reader of ${n} holds its lock \\(([0-9]{1,10})@([a-z0-9][a-z0-9.-]{0,62})(?: session ([0-9]{1,10}))?\\)`))) {
-    return { kind: "lock_held", pid: Number(m[1]), host: m[2] as string, session: m[3] === undefined ? null : Number(m[3]) };
+  if ((m = is(`^another reader of ${n} holds its lock \\(${HOLDER_PART}\\)`))) {
+    return { kind: "lock_held", pid: Number(m[1]), session: m[2] === undefined ? null : Number(m[2]) };
   }
   // "unknown (REASON)" stands where a holder would: the lock file could not be opened, so nothing says that anyone holds it.
   if (is(`^another reader of ${n} holds its lock \\(unknown \\(`)) return { kind: "lock_file" };
-  if (is(`^another reader of ${n} holds its lock `)) return { kind: "lock_held", pid: null, host: null, session: null };
+  if (is(`^another reader of ${n} holds its lock `)) return { kind: "lock_held", pid: null, session: null };
   if (is(`^another agent-mail process of this session is reading ${n}'s mail`)) return { kind: "busy" };
   if (is(`^cannot take ${n}'s turn lock: `)) return { kind: "turn_lock" };
   if (is("^--session [0-9]{1,10} is not the process that started this command$")) return { kind: "not_session" };
-  if ((m = is("^unrecognized arguments: (--[a-z][a-z-]{0,30})(?: |$)"))) return { kind: "unknown_option", option: m[1] as string };
+  if ((m = is("^unrecognized arguments: (--[a-z][a-z-]{0,30})(?: |$)"))) return { kind: "unknown_option", option: OPTIONS.has(m[1] as string) ? (m[1] as string) : null };
+  if (is("^unrecognized arguments: ")) return { kind: "unknown_option", option: null };
   if (is("^mailbox .+ does not exist$")) return { kind: "mailbox", what: "missing" };
   if (is("^mailbox .+ cannot be read \\(")) return { kind: "mailbox", what: "unreadable" };
   if (is("^mailbox .+ cannot be written; ")) return { kind: "mailbox", what: "unwritable" };

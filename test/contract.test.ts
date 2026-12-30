@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { errorKind, isMailName, parseHandoverHead, parseRefusal, parseRingLine, parseStatus, parseTaken, safeProblem, versionAtLeast } from "../src/contract.ts";
+import { errnoCode, errorKind, errorWords, isMailName, parseHandoverHead, parseRefusal, parseRingLine, parseStatus, parseTaken, safeProblem, signalName, versionAtLeast } from "../src/contract.ts";
 
 const SUCCESS = {
   v: 1,
@@ -207,8 +207,13 @@ describe("parseHandoverHead", () => {
   test("a refusal is an error with its problem", () => {
     const refusal = JSON.stringify({ v: 1, agent_mail: "2.6.0", name: "pi", error: "not_reader", problem: "another reader holds it" });
     expect(parseHandoverHead(refusal)).toEqual({ kind: "error", error: "not_reader", problem: "another process holds the name's reader lock or its turn, or a lock file cannot be opened" });
+    // Its words for a held lock carry the holder's host, so they are worded from the code too.
     const own = "another reader of pi holds its lock (812@hera session 4242); if that is your MCP server, use its receive and subscribe tools, and run agent-mail watch pi --doorbell to be woken";
-    expect(parseHandoverHead(JSON.stringify({ v: 1, agent_mail: "2.6.0", name: "pi", error: "not_reader", problem: own }))).toEqual({ kind: "error", error: "not_reader", problem: own });
+    expect(parseHandoverHead(JSON.stringify({ v: 1, agent_mail: "2.6.0", name: "pi", error: "not_reader", problem: own }))).toEqual({
+      kind: "error",
+      error: "not_reader",
+      problem: "another process holds the name's reader lock or its turn, or a lock file cannot be opened",
+    });
   });
 
   test("anything else is refused whole", () => {
@@ -236,13 +241,19 @@ describe("parseTaken", () => {
       doorbell: "another session on this host runs a doorbell for mail-dev (started by process 812)",
       host: "another reader of mail-dev may be active on clio: it published its subscriptions there at 20261230T075018.803775Z",
     };
+    // What is shown for each: a lock's holder by its process ids, never its host; the two others as agent-mail words them.
+    const shown = {
+      lock: "another session reads mail-dev's mail on this host: process 812, for the session of process 4242, holds the reader lock",
+      doorbell: said.doorbell,
+      host: said.host,
+    };
     const otherwise = {
       lock: "another session reads mail-dev's mail on this host: it holds the reader lock",
       doorbell: "another session on this host runs a doorbell for mail-dev",
       host: "another reader of mail-dev may be active on another host, which published mail-dev's member record",
     };
     for (const by of ["lock", "doorbell", "host"] as const) {
-      expect(parseTaken(answer({ by, taken: said[by] }))).toEqual({ kind: "taken", name: "mail-dev", by, why: said[by] });
+      expect(parseTaken(answer({ by, taken: said[by] }))).toEqual({ kind: "taken", name: "mail-dev", by, why: shown[by] });
       // Words in any other form, a peer's host that is no host name among them, are not repeated.
       for (const odd of ["another session \u001b[31mreads it", `${said[by]} and more`, said[by].replace("clio", "cl io; secret-text").replace("812", "8 secret-text")]) {
         if (odd !== said[by]) expect(parseTaken(answer({ by, taken: odd }))).toEqual({ kind: "taken", name: "mail-dev", by, why: otherwise[by] });
@@ -282,11 +293,11 @@ describe("parseRefusal", () => {
       ["agent-mail: invalid channel name 'Ops' (names are lower case: use 'ops')\n", { kind: "invalid_channel" }],
       ["agent-mail: +ops is pinned in the settings, so it cannot be unsubscribed\n", { kind: "pinned" }],
       ["agent-mail: pi already has 20 subscriptions; at most 20\n", { kind: "too_many", have: 20, most: 20 }],
-      ["agent-mail: another reader of pi holds its lock (812@hera session 4242); if that is your MCP server, use its tools\n", { kind: "lock_held", pid: 812, host: "hera", session: 4242 }],
-      ["agent-mail: another reader of pi holds its lock (812@hera); if that is your MCP server, use its tools\n", { kind: "lock_held", pid: 812, host: "hera", session: null }],
+      ["agent-mail: another reader of pi holds its lock (812@hera session 4242); if that is your MCP server, use its tools\n", { kind: "lock_held", pid: 812, session: 4242 }],
+      ["agent-mail: another reader of pi holds its lock (812@hera); if that is your MCP server, use its tools\n", { kind: "lock_held", pid: 812, session: null }],
       // "unknown (REASON)" in a holder's place: the lock file could not be opened, and nobody is known to hold it.
       ["agent-mail: another reader of pi holds its lock (unknown (Permission denied)); if that is your MCP server\n", { kind: "lock_file" }],
-      ["agent-mail: another reader of pi holds its lock (unknown); if that is your MCP server\n", { kind: "lock_held", pid: null, host: null, session: null }],
+      ["agent-mail: another reader of pi holds its lock (unknown); if that is your MCP server\n", { kind: "lock_held", pid: null, session: null }],
       ["agent-mail: another agent-mail process of this session is reading pi's mail; try again shortly\n", { kind: "busy" }],
       ["agent-mail: cannot take pi's turn lock: Permission denied\n", { kind: "turn_lock" }],
       ["agent-mail: --session 4242 is not the process that started this command\n", { kind: "not_session" }],
@@ -335,7 +346,7 @@ describe("parseRefusal", () => {
     expect(parseRefusal("agent-mail: there is no channel +a.b; agent-mail channel create makes one\n", "pi", "a.b")).toEqual({ kind: "no_channel" });
   });
 
-  test("what a refusal keeps is its kind, whole numbers, a host name and an option's name, and nothing else", () => {
+  test("what a refusal keeps is its kind, whole numbers, and a listed option or exception class, and nothing else", () => {
     const kept = JSON.stringify([
       read("agent-mail: another reader of pi holds its lock (812@hera session 4242); \u001b[31msecret-text\n"),
       read("agent-mail: pi already has 20 subscriptions; at most 20\n"),
@@ -345,10 +356,64 @@ describe("parseRefusal", () => {
     ]);
     expect(kept).not.toContain("secret-text");
     expect(kept).toBe(
-      '[{"kind":"lock_held","pid":812,"host":"hera","session":4242},{"kind":"too_many","have":20,"most":20},{"kind":"unknown_option","option":"--session"},{"kind":"crash","error":"ValueError"},{"kind":"settings"}]',
+      '[{"kind":"lock_held","pid":812,"session":4242},{"kind":"too_many","have":20,"most":20},{"kind":"unknown_option","option":"--session"},{"kind":"crash","error":"ValueError"},{"kind":"settings"}]',
     );
     // A holder that is not a plain "pid@host" keeps nothing of itself.
-    expect(read("agent-mail: another reader of pi holds its lock (812@hera/../secret-text)\n")).toEqual({ kind: "lock_held", pid: null, host: null, session: null });
+    expect(read("agent-mail: another reader of pi holds its lock (812@hera/../secret-text)\n")).toEqual({ kind: "lock_held", pid: null, session: null });
+  });
+});
+
+describe("a traceback on standard error", () => {
+  const read = (stderr: string) => parseRefusal(stderr, "pi", "ops");
+  const TRACE = 'Traceback (most recent call last):\n  File "/nix/store/x/bin/agent-mail", line 9459, in <module>\n    sys.exit(main(sys.argv[1:]))\n';
+
+  test("names the exception's class only when it is a listed one at the start of an unindented line", () => {
+    expect(read(`${TRACE}KeyError: 'subs'\n`)).toEqual({ kind: "crash", error: "KeyError" });
+    expect(read(`${TRACE}json.decoder.JSONDecodeError: Expecting value\n`)).toEqual({ kind: "crash", error: "JSONDecodeError" });
+    expect(read(`${TRACE}KeyboardInterrupt\n`)).toEqual({ kind: "crash", error: "KeyboardInterrupt" });
+    // The last of a chain is the one that ended the run.
+    expect(read(`${TRACE}KeyError: 'x'\n\nDuring handling of the above exception, another exception occurred:\n\n${TRACE}OSError: [Errno 13]\n`)).toEqual({ kind: "crash", error: "OSError" });
+  });
+
+  test("a message of several lines, or a class it does not list, leaves nothing of the text", () => {
+    const SECRET = "hunter2-secret-text";
+    for (const [stderr, error] of [
+      [`${TRACE}ValueError: bad\nmore of the message\n${SECRET}\n`, "ValueError"],
+      [`${TRACE}ValueError: bad\n${SECRET}: looks like a class\n`, "ValueError"],
+      [`${TRACE}${SECRET}\n`, null],
+      [`${TRACE}Hunter2Secret: ${SECRET}\n`, null],
+      [`${TRACE}Hunter2Secret\n`, null],
+      [`${TRACE}    ValueError: ${SECRET}\n`, null],
+      [`${TRACE}agent-mail: there is no channel +ops; ${SECRET}\n`, null],
+    ] as const) {
+      const refusal = read(stderr);
+      expect(refusal).toEqual({ kind: "crash", error });
+      expect(JSON.stringify(refusal).toLowerCase()).not.toContain("hunter2");
+    }
+  });
+
+  test("an option that is not one the extension passes is not named", () => {
+    expect(read("agent-mail: error: unrecognized arguments: --session 4242\n")).toEqual({ kind: "unknown_option", option: "--session" });
+    expect(read("agent-mail: error: unrecognized arguments: --hunter-two x\n")).toEqual({ kind: "unknown_option", option: null });
+    expect(read("agent-mail: error: unrecognized arguments: hunter2\n")).toEqual({ kind: "unknown_option", option: null });
+  });
+});
+
+describe("the words shown from a fixed list", () => {
+  test("a signal, an errno code and a refusal's code are shown only when they are one", () => {
+    expect(signalName("SIGKILL")).toBe("SIGKILL");
+    for (const odd of ["SIGhunter2", "hunter2", "", null, undefined]) expect(signalName(odd)).toBe("a signal");
+    expect(errnoCode({ code: "EACCES" })).toBe("EACCES");
+    for (const odd of [{ code: "EHUNTER2" }, { code: 13 }, {}, null, "EACCES"]) expect(errnoCode(odd)).toBeNull();
+    expect(errorWords("mailbox_missing")).toBe("mailbox missing");
+    expect(errorWords("hunter2_code")).toBe("a refusal");
+  });
+
+  test("an internal error of agent-mail names its class only when it is a listed one", () => {
+    expect(safeProblem("internal_error", "KeyError; see the agent-mail log")).toBe("KeyError; see the agent-mail log");
+    expect(safeProblem("internal_error", "Hunter2Secret; see the agent-mail log")).toBe("an internal error of agent-mail");
+    expect(safeProblem("no_identity", "AGENTDECK_IDENTITY_FILE cannot be read (Permission denied)")).toBe("AGENTDECK_IDENTITY_FILE cannot be read (Permission denied)");
+    expect(safeProblem("no_identity", "AGENTDECK_IDENTITY_FILE cannot be read (hunter two)")).toBe("no usable name was found for this session (agent-mail's own words are not shown here)");
   });
 });
 
@@ -358,6 +423,8 @@ describe("errorKind", () => {
     expect(errorKind(new TypeError("secret-text"))).toBe("TypeError");
     expect(errorKind(Object.assign(new Error("open /h/secret-text"), { code: "EACCES" }))).toBe("Error, EACCES");
     expect(errorKind(Object.assign(new Error("x"), { code: "secret-text", name: "secret text" }))).toBe("an error");
+    // A name and a code that only look like a class and an errno code are not shown either.
+    expect(errorKind(Object.assign(new Error("x"), { code: "EHUNTER2", name: "Hunter2Error" }))).toBe("an error");
     for (const odd of ["secret-text", null, undefined, { message: "secret-text" }]) expect(errorKind(odd)).toBe("an error");
   });
 });

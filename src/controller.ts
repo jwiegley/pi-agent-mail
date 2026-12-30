@@ -14,12 +14,15 @@
 
 import {
   cleanText,
+  errnoCode,
   errorKind,
+  errorWords,
   isMailName,
   parseRefusal,
   parseRingLine,
   parseStatus,
   parseTaken,
+  signalName,
   versionAtLeast,
   type MailStatus,
   type Refusal,
@@ -184,17 +187,24 @@ const SPAWN_WHY: Record<string, string> = {
 
 /** Why agent-mail could not be started, from the errno code alone: the error's own text names the program's path. */
 function spawnReason(code: string): string {
-  if (!/^E[A-Z0-9]{1,20}$/.test(code)) return "the program could not be started";
+  // Only a code from the fixed list is shown, never whatever else stands in its place.
+  if (errnoCode({ code }) === null) return "the program could not be started";
   return SPAWN_WHY[code] ? `${code}: ${SPAWN_WHY[code]}` : code;
+}
+
+/** How a run ended: its status, or the signal that ended it when that is a signal's name. */
+function exitWords(result: RunResult): string {
+  if (typeof result.code === "number" && Number.isInteger(result.code)) return String(result.code);
+  return result.signal === null ? "oddly" : `on ${signalName(result.signal)}`;
 }
 
 function describeFailure(result: RunResult, parsed: StatusResult | null): string {
   if (result.spawnError) return `agent-mail could not run (${spawnReason(result.spawnError)})`;
   if (result.timedOut) return "agent-mail did not answer within 10 s";
   if (result.truncated) return "agent-mail's answer was too long";
-  if (parsed?.kind === "error") return `${parsed.error.replace(/_/g, " ")}: ${parsed.problem}`;
+  if (parsed?.kind === "error") return `${errorWords(parsed.error)}: ${parsed.problem}`;
   if (parsed?.kind === "invalid") return `agent-mail's answer was not understood (${parsed.reason})`;
-  return `agent-mail exited ${result.code ?? result.signal ?? "oddly"}`;
+  return `agent-mail exited ${exitWords(result)}`;
 }
 
 /** One step of a /mailbox line: a subscription to drop, or a topic to subscribe as the line gives it. */
@@ -278,7 +288,7 @@ function stepReason(result: RunResult, refusal: Refusal, name: string, channel: 
         const whose = holder === "own" ? "; this Pi started that process" : holder === "other" ? "; that process does not descend from this Pi" : "";
         return refusal.pid === null
           ? `another process holds ${name}'s reader lock`
-          : `process ${refusal.pid} on ${refusal.host} holds ${name}'s reader lock${refusal.session === null ? "" : `, for the session of process ${refusal.session}`}${whose}`;
+          : `process ${refusal.pid} holds ${name}'s reader lock${refusal.session === null ? "" : `, for the session of process ${refusal.session}`}${whose}`;
       }
       case "busy":
         return `another agent-mail process of this session has ${name}'s mail in hand just now`;
@@ -287,7 +297,7 @@ function stepReason(result: RunResult, refusal: Refusal, name: string, channel: 
       case "not_session":
         return "agent-mail did not accept this Pi process as the command's session";
       case "unknown_option":
-        return `this agent-mail does not know the option ${refusal.option}`;
+        return refusal.option === null ? "this agent-mail does not know an option that it was given" : `this agent-mail does not know the option ${refusal.option}`;
       case "mailbox":
         return MAILBOX_WHAT[refusal.what];
       case "settings":
@@ -297,14 +307,14 @@ function stepReason(result: RunResult, refusal: Refusal, name: string, channel: 
       case "output":
         return "agent-mail could not print its answer";
       case "crash":
-        return `an internal error of agent-mail (${refusal.error})`;
+        return refusal.error === null ? "an internal error of agent-mail" : `an internal error of agent-mail (${refusal.error})`;
       case "silent":
         return "it gave no reason";
       case "unrecognized":
         return "it gave a reason that this extension does not recognize, so it is not shown here";
     }
   })();
-  return `agent-mail exited ${result.code ?? result.signal ?? "oddly"}: ${said}`;
+  return `agent-mail exited ${exitWords(result)}: ${said}`;
 }
 
 const AGAIN = "run the same /mailbox line again: what is already done stays as it is";
@@ -557,7 +567,7 @@ export class Controller {
     if (parsed?.kind === "error" && parsed.error === "no_identity") return this.becomeNameless(parsed.problem);
     if (parsed?.kind === "error") {
       this.name = parsed.name;
-      return this.becomeError(parsed.error.replace(/_/g, " "), parsed.problem);
+      return this.becomeError(errorWords(parsed.error), parsed.problem);
     }
     if (result.code === 2 && result.stdout.trim() === "") {
       // agent-mail 2.2 cannot say whether this session has a name; the doorbell would fail on
@@ -756,7 +766,7 @@ export class Controller {
     if (this.stopped) return;
     this.bell = null;
     this.bellGen++;
-    const how = code !== null ? `exit ${code}` : `signal ${signal ?? "unknown"}`;
+    const how = code !== null ? `exit ${code}` : signal === null ? "signal unknown" : `signal ${signalName(signal)}`;
     this.bellRefused = this.native && code === NOT_READER;
     this.bellState = this.bellRefused
       ? `stopped (another session holds ${this.name ?? "this name"}'s reader lock, or its lock file cannot be opened; tried again every ${Math.round(this.config.refreshMs / 1000)} s; ${LOG_HINT})`
