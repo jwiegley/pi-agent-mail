@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { isMailName, parseHandoverHead, parseRefusal, parseRingLine, parseStatus, parseTaken, safeProblem, versionAtLeast } from "../src/contract.ts";
+import { errorKind, isMailName, parseHandoverHead, parseRefusal, parseRingLine, parseStatus, parseTaken, safeProblem, versionAtLeast } from "../src/contract.ts";
 
 const SUCCESS = {
   v: 1,
@@ -275,7 +275,9 @@ describe("parseRefusal", () => {
       ["agent-mail: pi already has 20 subscriptions; at most 20\n", { kind: "too_many", have: 20, most: 20 }],
       ["agent-mail: another reader of pi holds its lock (812@hera session 4242); if that is your MCP server, use its tools\n", { kind: "lock_held", pid: 812, host: "hera", session: 4242 }],
       ["agent-mail: another reader of pi holds its lock (812@hera); if that is your MCP server, use its tools\n", { kind: "lock_held", pid: 812, host: "hera", session: null }],
-      ["agent-mail: another reader of pi holds its lock (unknown (Permission denied)); if that is your MCP server\n", { kind: "lock_held", pid: null, host: null, session: null }],
+      // "unknown (REASON)" in a holder's place: the lock file could not be opened, and nobody is known to hold it.
+      ["agent-mail: another reader of pi holds its lock (unknown (Permission denied)); if that is your MCP server\n", { kind: "lock_file" }],
+      ["agent-mail: another reader of pi holds its lock (unknown); if that is your MCP server\n", { kind: "lock_held", pid: null, host: null, session: null }],
       ["agent-mail: another agent-mail process of this session is reading pi's mail; try again shortly\n", { kind: "busy" }],
       ["agent-mail: cannot take pi's turn lock: Permission denied\n", { kind: "turn_lock" }],
       ["agent-mail: --session 4242 is not the process that started this command\n", { kind: "not_session" }],
@@ -338,6 +340,16 @@ describe("parseRefusal", () => {
     );
     // A holder that is not a plain "pid@host" keeps nothing of itself.
     expect(read("agent-mail: another reader of pi holds its lock (812@hera/../secret-text)\n")).toEqual({ kind: "lock_held", pid: null, host: null, session: null });
+  });
+});
+
+describe("errorKind", () => {
+  test("an exception is shown by its class and errno code, never by its message", () => {
+    expect(errorKind(new Error("spawn /h/secret-text/agent-mail ENOENT"))).toBe("Error");
+    expect(errorKind(new TypeError("secret-text"))).toBe("TypeError");
+    expect(errorKind(Object.assign(new Error("open /h/secret-text"), { code: "EACCES" }))).toBe("Error, EACCES");
+    expect(errorKind(Object.assign(new Error("x"), { code: "secret-text", name: "secret text" }))).toBe("an error");
+    for (const odd of ["secret-text", null, undefined, { message: "secret-text" }]) expect(errorKind(odd)).toBe("an error");
   });
 });
 

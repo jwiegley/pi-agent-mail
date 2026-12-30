@@ -292,7 +292,7 @@ describe("activation", () => {
     const h = harness((args) => {
       if (args.join(" ") === "pending --format json") {
         if (answer === "missing") return failure("mailbox_missing");
-        if (answer === "spawn") return { ...ok(""), code: null, spawnError: "spawn agent-mail EMFILE" };
+        if (answer === "spawn") return { ...ok(""), code: null, spawnError: "EMFILE" };
         return json(status());
       }
       return fullScript()(args);
@@ -309,7 +309,7 @@ describe("activation", () => {
   });
 
   test("agent-mail missing: inactive, no retries", async () => {
-    const h = harness(() => ({ ...ok(""), code: null, spawnError: "spawn agent-mail ENOENT" }));
+    const h = harness(() => ({ ...ok(""), code: null, spawnError: "ENOENT" }));
     await h.controller.start("tui");
     expect(h.bells).toEqual([]);
     expect(h.timers.size).toBe(0);
@@ -698,7 +698,7 @@ describe("failures inside the controller", () => {
     broken = true;
     await h.advance(30_000);
     expect(h.lastStatus()).toBe("✉ pi · stale");
-    expect(await h.controller.command("")).toContain("the last refresh failed: internal error: Error: boom");
+    expect(await h.controller.command("")).toContain("the last refresh failed: internal error: Error");
     h.bells[0].onLine(RING());
     await settle();
     await h.controller.onSettled();
@@ -926,14 +926,37 @@ describe("/mailbox: the join line, wired by the extension", () => {
     { name: "old", unread: 0, wake: true, write: true, pinned: false, missing: false },
     { name: "kept", unread: 0, wake: false, write: false, pinned: true, missing: false },
   ];
-  /** A session subscribed to fleet, old and the pinned kept; `answer` decides each subscribe and unsubscribe. */
-  const joining = (answer: (args: string[]) => RunResult | undefined = () => undefined, context = "") =>
-    fullScript((args) => {
-      if (args[0] === "subscribe" || args[0] === "unsubscribe") return answer(args) ?? ok("done\n");
-      if (args.includes("json")) return json(status({ channels: CHANNELS }));
+  type Sub = (typeof CHANNELS)[number];
+  /** One accepted subscribe or unsubscribe, as agent-mail keeps it: a pin in the settings stays, and keeps its wakes. */
+  const wire = (subs: Map<string, Sub>, args: string[]) => {
+    const name = args[2] as string;
+    const was = subs.get(name);
+    if (args[0] === "unsubscribe") {
+      if (!was?.pinned) subs.delete(name);
+      return;
+    }
+    const wake = args.includes("--wake") || (was?.pinned === true && was.wake);
+    subs.set(name, { name, unread: 0, wake, write: args.includes("--write"), pinned: was?.pinned === true, missing: false });
+  };
+  const listed = (subs: Map<string, Sub>) => [...subs.values()].sort((x, y) => x.name.localeCompare(y.name));
+  /**
+   * A session subscribed to fleet, old and the pinned kept, whose mailbox keeps what is wired;
+   * `answer` may refuse a subscribe or an unsubscribe, which then changes nothing.
+   */
+  const joining = (answer: (args: string[]) => RunResult | undefined = () => undefined, context = "") => {
+    const subs = new Map<string, Sub>(CHANNELS.map((channel) => [channel.name, channel]));
+    return fullScript((args) => {
+      if (args[0] === "subscribe" || args[0] === "unsubscribe") {
+        const refusal = answer(args);
+        if (refusal) return refusal;
+        wire(subs, args);
+        return ok("done\n");
+      }
+      if (args.includes("json")) return json(status({ channels: listed(subs) }));
       if (args.includes("context")) return ok(context);
       return undefined;
     });
+  };
   const wiring = (h: { runs: string[][] }) => h.runs.filter((args) => args[0] === "subscribe" || args[0] === "unsubscribe").map((args) => args.join(" "));
   const refused = (code: number): RunResult => ({ ...ok("", code) });
 
@@ -1015,8 +1038,12 @@ describe("/mailbox: the join line, wired by the extension", () => {
     const pending = h.controller.mailbox("pi ++nix-config !+vulcan");
     for (let i = 0; i < 8; i++) await h.advance(500);
     const text = await pending;
-    expect(text).toContain("the agent was asked to finish the wiring (3 calls)");
-    expect(text).toContain("done before it: dropped +old");
+    expect(text.split("\n").slice(0, 4)).toEqual([
+      "agent-mail: subscribe +fleet failed; the wiring stopped there.",
+      "why: agent-mail exited 4: it gave no reason",
+      "done before it: dropped +old",
+      "asked of the agent: +fleet, ++nix-config, !+vulcan (3 calls, through this session's own agent-mail server, which most likely holds the lock, though that was not confirmed); its answer says what each call did, and /mail shows the result.",
+    ]);
     expect(h.wakes.length).toBe(1);
     expect(h.wakes[0].display).toBe(true);
     const asked = h.wakes[0].text;
@@ -1034,12 +1061,12 @@ describe("/mailbox: the join line, wired by the extension", () => {
     h.setIdle(false);
     let pending = h.controller.mailbox("pi +a");
     for (let i = 0; i < 8; i++) await h.advance(500);
-    expect(await pending).toContain("Pi is busy; run /mailbox again when the agent has settled");
+    expect(await pending).toContain("agent-mail: unsubscribe +old failed; the wiring stopped there.\nwhy: agent-mail exited 4: it gave no reason\nnot done yet: drop +old, +fleet, +a. Pi is busy, so the agent was not asked to finish them through");
     h.setIdle(true);
     h.setTools(["read", "bash"]);
     pending = h.controller.mailbox("pi +a");
     for (let i = 0; i < 8; i++) await h.advance(500);
-    expect(await pending).toContain("no agent-mail tool is in reach");
+    expect(await pending).toContain("not done yet: drop +old, +fleet, +a. No agent-mail tool is in reach to ask this session's own agent-mail server");
     expect(h.wakes.length).toBe(0);
   });
 
@@ -1056,23 +1083,25 @@ describe("/mailbox: the join line, wired by the extension", () => {
   const NO_CHANNEL = "agent-mail: there is no channel +nope; agent-mail channel create makes one\n";
   const DOCTOR = "`agent-mail doctor pi` in a shell says what is wrong with the mailbox and the settings in agent-mail's own words, and writes nothing";
   const AGAIN = "run the same /mailbox line again: what is already done stays as it is";
-  type Sub = (typeof CHANNELS)[number];
   /**
-   * A mailbox as agent-mail keeps it: a step that succeeds changes what pending answers, and
-   * `answer` may refuse a step, with `saved` true when agent-mail saved the change all the same.
+   * The same mailbox, for the refusals: `answer` may refuse a step, with `saved` true when
+   * agent-mail saved the change all the same; `pending` may answer for pending; INITIAL is what
+   * the session is subscribed to.
    */
-  const keeping = (answer: (args: string[]) => { result: RunResult; saved?: boolean } | undefined, version = "2.3.0", pending: () => RunResult | undefined = () => undefined) => {
-    const subs = new Map<string, Sub>(CHANNELS.map((channel) => [channel.name, channel]));
+  const keeping = (
+    answer: (args: string[]) => { result: RunResult; saved?: boolean } | undefined,
+    version = "2.3.0",
+    pending: () => RunResult | undefined = () => undefined,
+    initial: readonly Sub[] = CHANNELS,
+  ) => {
+    const subs = new Map<string, Sub>(initial.map((channel) => [channel.name, channel]));
     return fullScript((args) => {
       if (args[0] === "subscribe" || args[0] === "unsubscribe") {
         const refused = answer(args);
-        if (refused === undefined || refused.saved) {
-          if (args[0] === "unsubscribe") subs.delete(args[2] as string);
-          else subs.set(args[2] as string, { name: args[2] as string, unread: 0, wake: args.includes("--wake"), write: args.includes("--write"), pinned: false, missing: false });
-        }
+        if (refused === undefined || refused.saved) wire(subs, args);
         return refused?.result ?? ok("done\n");
       }
-      if (args.includes("json")) return pending() ?? json(status({ agent_mail: version, channels: [...subs.values()].sort((x, y) => x.name.localeCompare(y.name)) }));
+      if (args.includes("json")) return pending() ?? json(status({ agent_mail: version, channels: listed(subs) }));
       return undefined;
     });
   };
@@ -1159,7 +1188,10 @@ describe("/mailbox: the join line, wired by the extension", () => {
       [said("agent-mail: pi already has 20 subscriptions; at most 20\n"), "why: agent-mail exited 1: pi already has 20 subscriptions, and agent-mail allows 20", "next: name fewer topics"],
       [said("agent-mail: the channel name 'a' is reserved\n"), "why: agent-mail exited 1: the channel name a is reserved", "next: choose another channel name"],
       [said("agent-mail: +a is not a channel: it is not our directory holding .agent-mail-channel\n"), "why: agent-mail exited 1: the mailbox's +a is not a channel (a symlink, not this user's, or without its marker)", "next: `agent-mail doctor` in a shell names what is wrong with +a, and writes nothing."],
-      [{ ...ok("", 0), code: null, spawnError: "spawn ENOENT" }, "why: agent-mail could not run (spawn ENOENT)", `next: /reload this Pi session, since a switch may have replaced the agent-mail program it runs; then ${AGAIN}.`],
+      [{ ...ok("", 0), code: null, spawnError: "ENOENT" }, "why: agent-mail could not run (ENOENT: the program is not there)", `next: /reload this Pi session, since a switch may have replaced the agent-mail program it runs; then ${AGAIN}.`],
+      [{ ...ok("", 0), code: null, spawnError: "ELOOP" }, "why: agent-mail could not run (ELOOP)", "next: /reload this Pi session"],
+      // Anything but an errno code in that place is not shown: an error's own text names the program's path.
+      [{ ...ok("", 0), code: null, spawnError: "spawn /h/secret-text/bin/agent-mail ENOENT" }, "why: agent-mail could not run (the program could not be started)", "next: /reload this Pi session"],
       [{ ...ok("", 0), code: null, signal: "SIGKILL" }, "why: agent-mail exited SIGKILL: it gave no reason", `next: ${DOCTOR}.`],
       [{ ...ok("", 0), code: null, timedOut: true }, "why: agent-mail did not answer within 10 s", `next: wait a moment, then ${AGAIN}. A step waits while this session's own agent-mail has pi's mail in hand (a delivery that Pi has not taken yet). If it fails the same way, ${DOCTOR}.`],
     ];
@@ -1173,6 +1205,7 @@ describe("/mailbox: the join line, wired by the extension", () => {
       expect(text).toContain(`${why}\n`);
       expect(text).toContain("done before it: dropped +old, +fleet\nnot done: +a\n");
       expect(text).toContain(next);
+      expect(text).not.toContain("secret-text");
     }
   });
 
@@ -1198,10 +1231,17 @@ describe("/mailbox: the join line, wired by the extension", () => {
       ],
       // A lock whose line names no process: nothing is asked of the process table, and nothing is asserted.
       [
-        said("agent-mail: another reader of pi holds its lock (unknown (Permission denied))\n", 4),
+        said("agent-mail: another reader of pi holds its lock (unknown); if that is your MCP server\n", 4),
         true,
         "why: agent-mail exited 4: another process holds pi's reader lock",
         `next: Whose it is could not be established here. If it is this session's own agent-mail server or doorbell, ${RELOAD}. If it is ${OTHER("pi")}, stop that one. Then ${AGAIN}.`,
+      ],
+      // A lock file that cannot be opened is held by no one: no reader is blamed, and none is to be stopped.
+      [
+        said("agent-mail: another reader of pi holds its lock (unknown (Permission denied)); if that is your MCP server\n", 4),
+        true,
+        "why: agent-mail exited 4: agent-mail could not open pi's reader lock file (a fault of the file or its directory; nothing says that another reader holds it)",
+        `next: ${RUNTIME}. Put that right, then ${AGAIN}.`,
       ],
     ];
     for (const [result, own, why, next] of cases) {
@@ -1266,7 +1306,7 @@ describe("/mailbox: the join line, wired by the extension", () => {
     expect(text.split("\n").slice(0, 5)).toEqual([
       "agent-mail: subscribe +a failed; the wiring stopped there.",
       "why: agent-mail exited 3: agent-mail could not print its answer",
-      "done before it: dropped +old, +fleet",
+      "accepted before it, and not read back: dropped +old, +fleet",
       "not checked: agent-mail did not answer afterwards, so whether +a, +b took effect is not known; /mail shows the subscriptions once it answers.",
       `next: ${AGAIN}.`,
     ]);
@@ -1293,17 +1333,19 @@ describe("/mailbox: the join line, wired by the extension", () => {
       for (let i = 0; i < 8; i++) await h.advance(500);
       return { h, text: await pending };
     };
-    const SERVER = "this session's own agent-mail server (process 812, which this Pi started) holds the mailbox lock";
+    const OWN = "this session's own agent-mail server, which holds the lock";
+    const LIKELY = "this session's own agent-mail server, which most likely holds the lock, though that was not confirmed";
     const LETS_GO = "the server lets go some minutes after the agent's last mail call; /mailbox then wires the line itself.";
-    const GUESS = "a process holds pi's reader lock, most likely this session's own agent-mail server, which was not confirmed";
     const SHOWN = `${PS(812)}: if it is another reader of pi (an \`agent-mail read\` or \`watch\` in a shell, or a second session with this name), nothing here can wire the line until that one is stopped.`;
+    // Every notice starts with the operation that failed, why, and what the mailbox has of the steps before it.
+    const HEAD = (why: string) => ["agent-mail: subscribe +a failed; the wiring stopped there.", `why: agent-mail exited 4: ${why}`, "done before it: dropped +old, +fleet"];
+    const MINE = HEAD("process 812 on hera holds pi's reader lock; this Pi started that process");
 
     // The holder descends from this Pi: it is the session's own server, and the notice says so.
     const own = await join((h) => h.setOwn(() => true));
     expect(own.text.split("\n")).toEqual([
-      `agent-mail: ${SERVER}, so the agent was asked to finish the wiring (2 calls).`,
-      "done before it: dropped +old, +fleet",
-      "asked of the agent: +a, !+b; its answer says what each call did, and /mail shows the result.",
+      ...MINE,
+      `asked of the agent: +a, !+b (2 calls, through ${OWN}); its answer says what each call did, and /mail shows the result.`,
       LETS_GO,
     ]);
     expect(own.h.wakes.length).toBe(1);
@@ -1312,20 +1354,18 @@ describe("/mailbox: the join line, wired by the extension", () => {
       h.setOwn(() => true);
       h.setIdle(false);
     });
-    expect(busy.text).toBe(`agent-mail: ${SERVER}, and Pi is busy; run /mailbox again when the agent has settled.\ndone before it: dropped +old, +fleet\nnot done yet: +a, !+b\n${LETS_GO}`);
+    expect(busy.text.split("\n")).toEqual([...MINE, `not done yet: +a, !+b. Pi is busy, so the agent was not asked to finish them through ${OWN}; run /mailbox again when the agent has settled.`, LETS_GO]);
     expect(busy.h.wakes.length).toBe(0);
     const toolless = await join((h) => {
       h.setOwn(() => true);
       h.setTools(["read", "bash"]);
     });
-    expect(toolless.text).toContain(`agent-mail: ${SERVER}, and no agent-mail tool is in reach to ask it; try /mailbox again in a few minutes.\ndone before it: dropped +old, +fleet\nnot done yet: +a, !+b\n${LETS_GO}\n`);
+    expect(toolless.text.split("\n").slice(0, 5)).toEqual([...MINE, `not done yet: +a, !+b. No agent-mail tool is in reach to ask ${OWN}; try /mailbox again in a few minutes.`, LETS_GO]);
 
     // The holder does not descend from this Pi: it is another reader, which no call of the agent's can pass. Nothing is asked.
     const other = await join((h) => h.setOwn(() => false));
     expect(other.text.split("\n").slice(0, 5)).toEqual([
-      "agent-mail: subscribe +a failed; the wiring stopped there.",
-      "why: agent-mail exited 4: process 812 on hera holds pi's reader lock; that process does not descend from this Pi",
-      "done before it: dropped +old, +fleet",
+      ...HEAD("process 812 on hera holds pi's reader lock; that process does not descend from this Pi"),
       "not done: +a, !+b",
       `next: ${PS(812)}. It does not descend from this Pi process, so it is ${OTHER("pi")}: stop that one. Then ${AGAIN}.`,
     ]);
@@ -1334,19 +1374,77 @@ describe("/mailbox: the join line, wired by the extension", () => {
     // Whose the holder is could not be told: the agent is asked, and the notice claims no more than that.
     const unknown = await join(() => {});
     expect(unknown.text.split("\n")).toEqual([
-      `agent-mail: ${GUESS}, so the agent was asked to finish the wiring (2 calls).`,
-      "done before it: dropped +old, +fleet",
-      "asked of the agent: +a, !+b; its answer says what each call did, and /mail shows the result.",
+      ...HEAD("process 812 on hera holds pi's reader lock"),
+      `asked of the agent: +a, !+b (2 calls, through ${LIKELY}); its answer says what each call did, and /mail shows the result.`,
       SHOWN,
     ]);
     expect(unknown.h.wakes[0].text).toContain("A process holds this session's mailbox lock, most likely its own agent-mail server, so finish the wiring through it.");
-    expect(unknown.text).not.toContain("own agent-mail server holds");
+    expect(unknown.text).not.toContain("server, which holds the lock");
     // A lock whose line names no process.
     const unnamed = await join((h) => h.setIdle(false), refused(4));
-    expect(unnamed.text).toBe(
-      `agent-mail: ${GUESS}, and Pi is busy; run /mailbox again when the agent has settled.\ndone before it: dropped +old, +fleet\nnot done yet: +a, !+b\n` +
-        "if /mailbox keeps answering this, another reader of pi may hold the lock (an `agent-mail read` or `watch` in a shell, or a second session with this name): stop that one, then run the same /mailbox line again.",
+    expect(unnamed.text.split("\n")).toEqual([
+      ...HEAD("it gave no reason"),
+      `not done yet: +a, !+b. Pi is busy, so the agent was not asked to finish them through ${LIKELY}; run /mailbox again when the agent has settled.`,
+      "if /mailbox keeps answering this, another reader of pi may hold the lock (an `agent-mail read` or `watch` in a shell, or a second session with this name): stop that one, then run the same /mailbox line again.",
+    ]);
+
+    // A lock file that cannot be opened, or a turn that is taken, is not the server's lock: nothing is asked of the agent.
+    for (const [stderr, why] of [
+      ["agent-mail: another reader of pi holds its lock (unknown (Permission denied)); if that is your MCP server\n", "agent-mail could not open pi's reader lock file (a fault of the file or its directory; nothing says that another reader holds it)"],
+      ["agent-mail: cannot take pi's turn lock: Permission denied\n", "agent-mail could not open pi's turn lock file (a fault of the file, not a busy reader)"],
+    ] as const) {
+      const fault = await join((h) => h.setOwn(() => true), said(stderr, 4));
+      expect(fault.text.split("\n").slice(0, 5)).toEqual([...HEAD(why), "not done: +a, !+b", `next: ${RUNTIME}. Put that right, then ${AGAIN}.`]);
+      expect(fault.h.wakes.length).toBe(0);
+    }
+  });
+
+  test("what was done is what the mailbox has: a pin in agent-mail's settings that overrides a step's flags is shown as it is", async () => {
+    // +fleet is pinned with wakes in the settings. agent-mail accepts "subscribe fleet --no-wake", and the channel keeps its wakes.
+    const PINNED: Sub[] = [{ name: "fleet", unread: 0, wake: true, write: false, pinned: true, missing: false }];
+    const AS_IT_IS = "++fleet (asked as +fleet; the channel is pinned in agent-mail's settings, which decide)";
+    const failing = harness(keeping(refuse("nope", said(NO_CHANNEL)), "2.6.0", undefined, PINNED));
+    await failing.controller.start("tui");
+    const lines = (await failing.controller.mailbox("pi +a +nope")).split("\n");
+    expect(lines.slice(0, 4)).toEqual([
+      "agent-mail: subscribe +nope failed; the wiring stopped there.",
+      "why: agent-mail exited 1: there is no channel +nope",
+      `done before it: ${AS_IT_IS}, +a`,
+      "not done: +nope",
+    ]);
+    // The line above and the details under it say the same of +fleet.
+    expect(lines.slice(5).join("\n")).toContain("+fleet: 0 waiting (wake, pinned)");
+    const joined = harness(keeping(() => undefined, "2.6.0", undefined, PINNED));
+    await joined.controller.start("tui");
+    expect((await joined.controller.mailbox("pi !+a")).split("\n")[0]).toBe(`agent-mail: pi joined: ${AS_IT_IS}, !+a`);
+  });
+
+  test("an accepted step that the mailbox does not show is not called done", async () => {
+    // A mailbox that accepts every step and keeps none of them.
+    const h = harness(
+      fullScript((args) => {
+        if (args[0] === "subscribe" || args[0] === "unsubscribe") return args[2] === "nope" ? said(NO_CHANNEL) : ok("done\n");
+        if (args.includes("json")) return json(status({ channels: CHANNELS }));
+        return undefined;
+      }),
     );
+    await h.controller.start("tui");
+    const text = await h.controller.mailbox("pi +a +nope");
+    expect(text).toContain("done before it: +old is still subscribed, ++fleet (asked as +fleet; the mailbox has it so), +a is not subscribed\nnot done: +nope\n");
+  });
+
+  test("an exception's text never reaches a notice: only its class does", async () => {
+    let broken = false;
+    const h = harness((args) => {
+      if (broken) throw Object.assign(new Error("spawn /h/secret-text/bin/agent-mail ENOENT"), { code: "ENOENT" });
+      return fullScript()(args);
+    });
+    await h.controller.start("tui");
+    broken = true;
+    const texts = [await h.controller.mailbox("pi +a"), await h.controller.command("check"), await h.controller.command("")];
+    expect(texts[0]).toBe("agent-mail: /mailbox failed: Error, ENOENT");
+    for (const text of texts) expect(text).not.toContain("secret-text");
+    expect(texts[2]).toContain("the last refresh failed: internal error: Error, ENOENT");
   });
 
   test("no words of agent-mail's JSON answers reach /mail or /mailbox either: a settings value in a refusal stays out", async () => {
@@ -1524,7 +1622,7 @@ describe("the extension as the reader (agent-mail 2.6)", () => {
     await h.controller.onSettled();
     await settle();
     expect(thrown.log).toEqual({ take: 0, refuse: 1, committed: true });
-    expect(await h.controller.command("")).toContain("the last read failed: Pi did not take the delivery, which went back (Error: Pi refused the message)");
+    expect(await h.controller.command("")).toContain("the last read failed: Pi did not take the delivery, which went back (Error)");
     await h.advance(30_000);
     expect(good.log.take).toBe(1);
     expect(h.wakes.length).toBe(1);
@@ -1637,7 +1735,7 @@ describe("the extension as the reader (agent-mail 2.6)", () => {
     const h = harness(native());
     await h.controller.start("tui");
     h.bells[0].onExit(4, null);
-    expect(await h.controller.command("")).toContain("doorbell: stopped (another session holds pi's reader lock; tried again every 30 s");
+    expect(await h.controller.command("")).toContain("doorbell: stopped (another session holds pi's reader lock, or its lock file cannot be opened; tried again every 30 s");
     expect(h.controller.blocks("mcp", { server: "agent-mail", tool: "receive" })).toBeNull(); // the extension cannot read now
     expect(h.controller.reads()).toBe(false);
     await h.advance(30_000);
@@ -1663,7 +1761,18 @@ describe("the extension as the reader (agent-mail 2.6)", () => {
   });
 
   test("/mailbox wires through this Pi's own runs, which pass the lock its doorbell or server holds", async () => {
-    const h = harness(native(undefined, (args) => (args[0] === "subscribe" || args[0] === "unsubscribe" ? ok("done\n") : undefined)));
+    const wired = [{ name: "fleet", unread: 0, wake: true, write: false, pinned: false, missing: false }];
+    const h = harness(
+      native(
+        () => ({ channels: wired }),
+        (args) => {
+          if (args[0] !== "subscribe") return undefined;
+          const at = wired.findIndex((channel) => channel.name === args[2]);
+          wired.splice(at < 0 ? wired.length : at, at < 0 ? 0 : 1, { name: args[2] as string, unread: 0, wake: args.includes("--wake"), write: args.includes("--write"), pinned: false, missing: false });
+          return ok("done\n");
+        },
+      ),
+    );
     h.setReader(() => empty);
     await h.controller.start("tui");
     const text = await h.controller.mailbox("pi ++nix-config");
@@ -1686,12 +1795,15 @@ describe("/mailbox NAME for a session whose title gives no name", () => {
    */
   function nameless(problem: string, answer: (name: string) => RunResult = free) {
     const state = { bound: null as string | null };
+    const wired = new Map<string, Record<string, unknown>>();
+    const channels = () => [...wired.values()];
     const script: Script = (args, unbound) => {
       if (args[0] === "taken") return answer(args[1] as string);
+      if (args[0] === "subscribe") wired.set(args[2] as string, { name: args[2], unread: 0, wake: args.includes("--wake"), write: args.includes("--write"), pinned: false, missing: false });
       if (args[0] === "subscribe" || args[0] === "unsubscribe") return ok("done\n");
       const name = unbound ? null : state.bound;
-      if (args.join(" ") === "pending --format json") return name === null ? none(problem) : json(status({ agent_mail: "2.6.0", name }));
-      if (args.includes("json")) return json(status({ agent_mail: "2.6.0", name: args[1] }));
+      if (args.join(" ") === "pending --format json") return name === null ? none(problem) : json(status({ agent_mail: "2.6.0", name, channels: channels() }));
+      if (args.includes("json")) return json(status({ agent_mail: "2.6.0", name: args[1], channels: channels() }));
       throw new Error(`unexpected run ${args.join(" ")}`);
     };
     const h = harness(script);

@@ -122,7 +122,8 @@ describe("runAgentMail", () => {
 
   test("reports a program that is not there", async () => {
     const result = await runAgentMail(join(import.meta.dir, "no-such-agent-mail"), ["pending"]);
-    expect(result.spawnError).not.toBeNull();
+    // The errno code alone: the error's message names the program's path.
+    expect(result.spawnError).toBe("ENOENT");
     expect(result.code).toBeNull();
   });
 });
@@ -285,7 +286,7 @@ describe("handoverAgentMail", () => {
     expect(usage).toMatchObject({ kind: "failed", reason: null, result: { code: 2 } });
     const missing = await handoverAgentMail("/nonexistent/agent-mail", ["read"]);
     expect(missing.kind).toBe("failed");
-    if (missing.kind === "failed") expect(missing.result.spawnError).not.toBeNull();
+    if (missing.kind === "failed") expect(missing.result.spawnError).toBe("ENOENT");
   });
 
   test("a delivery larger than the cap, one cut short, and one that never comes are failures, and the child ends", async () => {

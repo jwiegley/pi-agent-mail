@@ -157,6 +157,16 @@ function safeTaken(by: "lock" | "doorbell" | "host", name: string, text: string)
   return new RegExp(form).test(plain) ? plain : otherwise;
 }
 
+/**
+ * An exception as far as it may be shown: its class and its errno code, never its message, which
+ * can hold a path, a command line or a value.
+ */
+export function errorKind(error: unknown): string {
+  const name = error instanceof Error && /^[A-Za-z_][A-Za-z0-9_]{0,40}$/.test(error.name) ? error.name : "an error";
+  const code = (error as { code?: unknown } | null | undefined)?.code;
+  return typeof code === "string" && /^E[A-Z0-9]{1,20}$/.test(code) ? `${name}, ${code}` : name;
+}
+
 class Refused extends Error {}
 
 function refuse(reason: string): never {
@@ -371,6 +381,8 @@ export type Refusal =
   | { kind: "invalid_channel" }
   | { kind: "pinned" }
   | { kind: "too_many"; have: number; most: number }
+  /** agent-mail could not open the name's reader lock file at all: a fault of the file, and no sign of another reader. */
+  | { kind: "lock_file" }
   /** Another process holds the name's reader lock; PID and HOST when the lock's line names them. */
   | { kind: "lock_held"; pid: number | null; host: string | null; session: number | null }
   /** A process of this same session has the name's turn: it reads or writes the mail just now. */
@@ -418,6 +430,8 @@ export function parseRefusal(stderr: string, name: string, channel: string): Ref
   if ((m = is(`^another reader of ${n} holds its lock \\(([0-9]{1,10})@([a-z0-9][a-z0-9.-]{0,62})(?: session ([0-9]{1,10}))?\\)`))) {
     return { kind: "lock_held", pid: Number(m[1]), host: m[2] as string, session: m[3] === undefined ? null : Number(m[3]) };
   }
+  // "unknown (REASON)" stands where a holder would: the lock file could not be opened, so nothing says that anyone holds it.
+  if (is(`^another reader of ${n} holds its lock \\(unknown \\(`)) return { kind: "lock_file" };
   if (is(`^another reader of ${n} holds its lock `)) return { kind: "lock_held", pid: null, host: null, session: null };
   if (is(`^another agent-mail process of this session is reading ${n}'s mail`)) return { kind: "busy" };
   if (is(`^cannot take ${n}'s turn lock: `)) return { kind: "turn_lock" };

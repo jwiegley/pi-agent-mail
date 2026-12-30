@@ -47,7 +47,11 @@ agent-mail saves a change before it answers: a step that failed but is in effect
 `in effect all the same`, and when agent-mail does not answer afterwards the notice says `not
 checked` and claims nothing. A held reader lock names its holder's process, and the notice calls
 it this session's own server or another reader only when the process table says which: the holder
-descends from this Pi process, or it does not. When that cannot be told, the notice says so. Running the same line again is always safe: what
+descends from this Pi process, or it does not. When that cannot be told, the notice says so. A lock
+file that cannot be opened is reported as a fault of the file, not as another reader. What was
+done is listed as the mailbox has it: a channel pinned in agent-mail's settings keeps its wakes
+whatever the line asks, and the notice shows it so. Of an exception, and of a program that could
+not be started, only the class and the errno code are shown, never the message, which names paths. Running the same line again is always safe: what
 is already wired stays as it is. The commonest
 refusal is a channel that does not exist: a channel is made once, by hand, with
 `agent-mail channel create NAME --purpose "TEXT"`, and `agent-mail channels` lists those that

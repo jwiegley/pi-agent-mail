@@ -5,7 +5,7 @@
 
 import { afterAll, describe, expect, test } from "bun:test";
 import { type ChildProcess, execFileSync, spawn, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -277,6 +277,20 @@ describe.skipIf(!NATIVE)("agent-mail 2.6 as the extension's reader, for real", (
     // A reserved name and a session without a name are refused in words that hold names alone, and those are shown.
     const unnamed = await run(["pending", "--format", "json"]);
     expect(parseStatus(unnamed.stdout)).toMatchObject({ kind: "error", error: "no_identity", problem: "no source names this session" });
+
+    // A reader lock file that cannot be opened: agent-mail words it as a held lock with "unknown (REASON)"
+    // for a holder, and the extension reads it as a fault of the file, with no reader to blame.
+    const runtime = join(root, "runtime");
+    mkdirSync(runtime, { mode: 0o700 });
+    const elsewhere = { AGENT_MAIL_RUNTIME_DIR: runtime };
+    expect((await run(["subscribe", "locked", "wired", ...mine], elsewhere)).code).toBe(0);
+    const lockFile = readdirSync(runtime).find((entry) => entry.endsWith("-locked.reader")) as string;
+    chmodSync(join(runtime, lockFile), 0o000);
+    const shut = await run(["subscribe", "locked", "wired", ...mine], elsewhere);
+    chmodSync(join(runtime, lockFile), 0o600);
+    expect(shut.code).toBe(4);
+    expect(shut.stderr).toContain("holds its lock (unknown (");
+    expect(parseRefusal(shut.stderr, "locked", "wired")).toEqual({ kind: "lock_file" });
 
     // A reader of another session holds the name's lock: the lock's line names its process and host.
     let exited = false;

@@ -110,9 +110,14 @@ pi26)
     ;;
 named)
     # agent-mail 2.6 for a session whose title binds nothing (FAKE_NAMES is the problem it gives):
-    # it answers as the session AGENT_MAIL_NAME names, once that is set.
+    # it answers as the session AGENT_MAIL_NAME names, once that is set. Each quiet subscribe
+    # beyond the default channel is kept in the file FAKE_SUBS, so that pending shows it.
     full() {
-        printf '{"v": 1, "agent_mail": "2.6.0", "name": "%s", "host": "hera", "paused": false, "direct": 0, "broadcast": 0, "channels": [{"name": "fleet", "unread": 0, "wake": false, "write": false, "pinned": false, "missing": false}], "write_targets": [], "default_channel": "fleet", "ring": null, "last_delivery": null}\n' "$1"
+        more=
+        if [ -n "$FAKE_SUBS" ] && [ -s "$FAKE_SUBS" ]; then
+            more=$(sort -u "$FAKE_SUBS" | awk '{ printf ", {\"name\": \"%s\", \"unread\": 0, \"wake\": false, \"write\": false, \"pinned\": false, \"missing\": false}", $1 }')
+        fi
+        printf '{"v": 1, "agent_mail": "2.6.0", "name": "%s", "host": "hera", "paused": false, "direct": 0, "broadcast": 0, "channels": [{"name": "fleet", "unread": 0, "wake": false, "write": false, "pinned": false, "missing": false}%s], "write_targets": [], "default_channel": "fleet", "ring": null, "last_delivery": null}\n' "$1" "$more"
     }
     case "$1 $2" in
     "pending --format")
@@ -129,7 +134,10 @@ named)
         exit 1
         ;;
     "taken "*) printf '{"v": 1, "agent_mail": "2.6.0", "name": "%s", "host": "hera", "by": null, "taken": null}\n' "$2" ;;
-    "subscribe "* | "unsubscribe "*) echo "done" ;;
+    "subscribe "* | "unsubscribe "*)
+        if [ "$1" = subscribe ] && [ "$3" != fleet ] && [ -n "$FAKE_SUBS" ]; then echo "$3" >>"$FAKE_SUBS"; fi
+        echo "done"
+        ;;
     "watch --doorbell") sleep 30 ;;
     "read "*) printf '{"v": 1, "agent_mail": "2.6.0", "name": "%s", "bytes": 0, "items": 0, "more": 0}\n' "$2" ;;
     *)

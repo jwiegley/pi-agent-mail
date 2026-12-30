@@ -96,7 +96,7 @@ async function until(what: () => boolean, ms = 5_000) {
 
 const saved = { ...process.env };
 afterEach(() => {
-  for (const key of ["FAKE_MODE", "FAKE_JSON", "FAKE_MAIL", "FAKE_BODY", "FAKE_LOG", "FAKE_RING", "FAKE_NAMES", "AGENT_MAIL_NAME"]) {
+  for (const key of ["FAKE_MODE", "FAKE_JSON", "FAKE_MAIL", "FAKE_BODY", "FAKE_LOG", "FAKE_RING", "FAKE_NAMES", "FAKE_SUBS", "AGENT_MAIL_NAME"]) {
     if (saved[key] === undefined) delete process.env[key];
     else process.env[key] = saved[key];
   }
@@ -560,6 +560,8 @@ describe("a name given with /mailbox, end to end", () => {
     delete process.env.AGENT_MAIL_NAME;
     process.env.FAKE_MODE = "named";
     process.env.FAKE_NAMES = RESERVED;
+    const kept = mkdtempSync(join(tmpdir(), "pi-agent-mail-named-"));
+    process.env.FAKE_SUBS = join(kept, "subs");
     const f = fakePi();
     createAgentMailExtension({ bin: FAKE, env: process.env })(f.pi as any);
     const c = fakeCtx("rpc");
@@ -585,7 +587,7 @@ describe("a name given with /mailbox, end to end", () => {
     ]);
     expect(process.env.AGENT_MAIL_NAME).toBe("mail-dev-2");
     expect(f.entries).toEqual([{ customType: NAME_ENTRY, data: { name: "mail-dev-2" } }]);
-    expect(c.statuses[c.statuses.length - 1]).toEqual(["agent-mail", "✉ mail-dev-2"]);
+    expect(c.statuses[c.statuses.length - 1]).toEqual(["agent-mail", "✉ mail-dev-2 · +nix-config"]);
 
     // A reload: the next runtime finds the entry in the session and binds the name again.
     f.emit("session_shutdown", { reason: "reload" }, c.ctx);
@@ -593,7 +595,7 @@ describe("a name given with /mailbox, end to end", () => {
     const next = fakeCtx("rpc");
     next.ctx.sessionManager.getLatestCustomEntry = (type: string) => (type === NAME_ENTRY ? { type: "custom", customType: NAME_ENTRY, data: { name: "mail-dev-2" } } : undefined);
     f.emit("session_start", { reason: "reload" }, next.ctx);
-    await until(() => next.statuses.some(([, text]) => text === "✉ mail-dev-2"));
+    await until(() => next.statuses.some(([, text]) => text === "✉ mail-dev-2 · +nix-config"));
     expect(process.env.AGENT_MAIL_NAME).toBe("mail-dev-2");
 
     // Another session of this Pi process (/new) has no entry: the binding is taken away.

@@ -67,6 +67,10 @@ export interface RunResult {
   timedOut: boolean;
   truncated: boolean;
   aborted: boolean;
+  /**
+   * When agent-mail could not be started: the errno code of the failure (ENOENT, EACCES), or
+   * "unknown". Never the error's message, which names the program's path.
+   */
   spawnError: string | null;
 }
 
@@ -84,8 +88,14 @@ function launch(bin: string, args: readonly string[], env: NodeJS.ProcessEnv | u
   try {
     return spawn(bin, [...args], { stdio: [input ? "pipe" : "ignore", "pipe", errors ? "pipe" : "ignore"], env: env ?? process.env, detached: true });
   } catch (error) {
-    return error instanceof Error ? error.message : String(error);
+    return spawnCode(error);
   }
+}
+
+/** The errno code of a failed start, or "unknown" (see RunResult.spawnError). */
+function spawnCode(error: unknown): string {
+  const code = (error as { code?: unknown } | null | undefined)?.code;
+  return typeof code === "string" && /^E[A-Z0-9]{1,20}$/.test(code) ? code : "unknown";
 }
 
 function signalGroup(child: ChildProcess, signal: NodeJS.Signals): void {
@@ -165,7 +175,7 @@ export function runAgentMail(bin: string, args: readonly string[], opts: RunOpti
       errorSize += kept.length;
     });
     child.on("error", (error) => {
-      spawnError = error.message;
+      spawnError = spawnCode(error);
       if (child.pid === undefined) finish(null, null);
     });
     child.on("close", (code, signal) => finish(code, signal));
@@ -452,7 +462,7 @@ export function handoverAgentMail(bin: string, args: readonly string[], opts: Ha
     child.on("error", (error) => {
       if (child.pid === undefined) {
         closed = true;
-        settle({ kind: "failed", result: result({ spawnError: error.message }), reason: null });
+        settle({ kind: "failed", result: result({ spawnError: spawnCode(error) }), reason: null });
       }
     });
     child.on("close", (code, signal) => {

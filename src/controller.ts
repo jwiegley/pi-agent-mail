@@ -14,6 +14,7 @@
 
 import {
   cleanText,
+  errorKind,
   isMailName,
   parseRefusal,
   parseRingLine,
@@ -173,8 +174,22 @@ const LOG_HINT = "see ~/.local/state/agent-mail/log";
 const REFRESHING: ReadonlySet<AgentMailOp> = new Set(["receive", "reread", "subscribe", "unsubscribe", "send"]);
 const MAX_TRACKED_CALLS = 64;
 
+const SPAWN_WHY: Record<string, string> = {
+  ENOENT: "the program is not there",
+  EACCES: "the program may not be run",
+  EMFILE: "this Pi process has too many files open",
+  ENFILE: "the host has too many files open",
+  EAGAIN: "no more processes can be started just now",
+};
+
+/** Why agent-mail could not be started, from the errno code alone: the error's own text names the program's path. */
+function spawnReason(code: string): string {
+  if (!/^E[A-Z0-9]{1,20}$/.test(code)) return "the program could not be started";
+  return SPAWN_WHY[code] ? `${code}: ${SPAWN_WHY[code]}` : code;
+}
+
 function describeFailure(result: RunResult, parsed: StatusResult | null): string {
-  if (result.spawnError) return `agent-mail could not run (${cleanText(result.spawnError, 80)})`;
+  if (result.spawnError) return `agent-mail could not run (${spawnReason(result.spawnError)})`;
   if (result.timedOut) return "agent-mail did not answer within 10 s";
   if (result.truncated) return "agent-mail's answer was too long";
   if (parsed?.kind === "error") return `${parsed.error.replace(/_/g, " ")}: ${parsed.problem}`;
@@ -197,6 +212,22 @@ interface JoinStep {
 
 /** The step as something still to do: "drop +a", "!++a". */
 const pendingLabel = (step: JoinStep): string => step.label.replace(/^dropped /, "drop ");
+
+/**
+ * STEP as the mailbox, read as STATUS, has it now: the step's own label when the mailbox is as
+ * the step asks, and otherwise what it has instead. agent-mail accepts a subscribe that a pin
+ * in its settings overrides (a pinned wake channel keeps its wakes), so an accepted step is not
+ * proof of its flags.
+ */
+function effectLabel(status: MailStatus, step: JoinStep): string {
+  const now = status.channels.find((channel) => channel.name === step.channel);
+  if (step.op === "unsubscribe") return now === undefined ? step.label : `+${step.channel} is still subscribed`;
+  if (now === undefined) return `${step.label} is not subscribed`;
+  if (now.missing) return `${step.label} (the channel is missing)`;
+  if (now.wake === step.wake && now.write === step.write) return step.label;
+  const has = `${now.write ? "!" : ""}${now.wake ? "++" : "+"}${step.channel}`;
+  return `${has} (asked as ${step.label}; ${now.pinned ? "the channel is pinned in agent-mail's settings, which decide" : "the mailbox has it so"})`;
+}
 
 /** True when the mailbox, as STATUS reads it, already is as STEP asks. */
 function stepHolds(status: MailStatus, step: JoinStep): boolean {
@@ -240,6 +271,8 @@ function stepReason(result: RunResult, refusal: Refusal, name: string, channel: 
         return `+${channel} is pinned in agent-mail's settings, so it cannot be dropped`;
       case "too_many":
         return `${name} already has ${refusal.have} subscriptions, and agent-mail allows ${refusal.most}`;
+      case "lock_file":
+        return `agent-mail could not open ${name}'s reader lock file (a fault of the file or its directory; nothing says that another reader holds it)`;
       case "lock_held": {
         const whose = holder === "own" ? "; this Pi started that process" : holder === "other" ? "; that process does not descend from this Pi" : "";
         return refusal.pid === null
@@ -311,6 +344,7 @@ function nextStep(result: RunResult, refusal: Refusal, name: string, channel: st
     }
     case "busy":
       return `next: wait a moment, then ${AGAIN}. This session's own agent-mail was reading or writing ${name}'s mail.`;
+    case "lock_file":
     case "turn_lock":
     case "runtime_dir":
       return `next: ${runtime}. Put that right, then ${AGAIN}.`;
@@ -412,7 +446,7 @@ export class Controller {
     try {
       await this.probeBound();
     } catch (error) {
-      if (!this.stopped) this.becomeError("internal error", cleanText(String(error), 160));
+      if (!this.stopped) this.becomeError("internal error", errorKind(error));
     }
   }
 
@@ -462,7 +496,7 @@ export class Controller {
   private fail(error: unknown): void {
     if (this.stopped) return;
     this.stale = true;
-    this.lastFailure = `internal error: ${cleanText(String(error), 160)}`;
+    this.lastFailure = `internal error: ${errorKind(error)}`;
     this.render();
   }
 
@@ -720,7 +754,7 @@ export class Controller {
     const how = code !== null ? `exit ${code}` : `signal ${signal ?? "unknown"}`;
     this.bellRefused = this.native && code === NOT_READER;
     this.bellState = this.bellRefused
-      ? `stopped (another session holds ${this.name ?? "this name"}'s reader lock; tried again every ${Math.round(this.config.refreshMs / 1000)} s; ${LOG_HINT})`
+      ? `stopped (another session holds ${this.name ?? "this name"}'s reader lock, or its lock file cannot be opened; tried again every ${Math.round(this.config.refreshMs / 1000)} s; ${LOG_HINT})`
       : `stopped (${how}; ${LOG_HINT})`;
     this.render();
   }
@@ -808,7 +842,7 @@ export class Controller {
 
   private describeHandover(h: Extract<Handover, { kind: "failed" }>): string {
     if (h.reason) return h.reason;
-    if (h.result.code === NOT_READER) return `another session holds ${this.name ?? "this name"}'s reader lock, or its turn (${LOG_HINT})`;
+    if (h.result.code === NOT_READER) return `another session holds ${this.name ?? "this name"}'s reader lock or its turn, or a lock file cannot be opened (${LOG_HINT})`;
     return describeFailure(h.result, null);
   }
 
@@ -856,7 +890,7 @@ export class Controller {
         } catch (error) {
           await h.refuse();
           this.deferred = true;
-          this.readProblem = `Pi did not take the delivery, which went back (${cleanText(String(error), 160)})`;
+          this.readProblem = `Pi did not take the delivery, which went back (${errorKind(error)})`;
           this.render();
           return "failed";
         }
@@ -1117,7 +1151,7 @@ export class Controller {
       return await this.commandOnce(args);
     } catch (error) {
       this.fail(error);
-      return `agent-mail: /mail failed: ${cleanText(String(error), 160)}`;
+      return `agent-mail: /mail failed: ${errorKind(error)}`;
     }
   }
 
@@ -1170,8 +1204,6 @@ export class Controller {
       if (line.specs.length === 0) return [...note, this.details(), MAILBOX_USAGE].join("\n");
       const status = this.status;
       const keep = new Set([status.defaultChannel, ...line.specs.map((spec) => spec.channel)]);
-      const done: string[] = [];
-      const before = (): string[] => [...note, ...(done.length > 0 ? [`done before it: ${done.join(", ")}`] : [])];
       // With agent-mail 2.6 this Pi's own runs pass the reader lock that its doorbell or MCP server holds.
       const mine = this.native ? ["--session", String(this.deps.pid)] : [];
       const named = new Set(line.specs.map((spec) => spec.channel));
@@ -1198,29 +1230,49 @@ export class Controller {
           call: `subscribe {"channel": "${spec.channel}", "wake": ${spec.wake}, "write": ${spec.write}}`,
         })),
       ];
+      // What agent-mail accepted is not yet what the mailbox has: a pin in the settings overrides a
+      // subscribe's flags, and a run can fail after its change was saved. So every list below is
+      // made from the mailbox as read afterwards, and says so when it could not be read.
+      const accepted: JoinStep[] = [];
+      const readBack = async (): Promise<MailStatus | null> => {
+        await this.refresh();
+        return this.stale ? null : this.status;
+      };
+      const doneLine = (now: MailStatus | null): string[] => {
+        if (accepted.length === 0) return [];
+        if (now === null) return [`accepted before it, and not read back: ${accepted.map((one) => one.label).join(", ")}`];
+        return [`done before it: ${accepted.map((one) => effectLabel(now, one)).join(", ")}`];
+      };
       for (const [index, step] of steps.entries()) {
         const result = await this.locked(step.args);
         if (this.stopped) return "agent-mail: stopped";
         if (result.code === 0) {
-          done.push(step.label);
+          accepted.push(step);
           continue;
         }
         const refusal = parseRefusal(result.stderr, name, step.channel);
-        const left = steps.slice(index);
         const holder = await this.holderOf(refusal);
         if (this.stopped) return "agent-mail: stopped";
+        const now = await readBack();
+        if (this.stopped) return "agent-mail: stopped";
+        const left = steps.slice(index);
+        const held = now === null ? [] : left.filter((one) => stepHolds(now, one));
+        const open = now === null ? left : left.filter((one) => !stepHolds(now, one));
+        const head = [
+          `agent-mail: ${step.op} +${step.channel} failed; the wiring stopped there.`,
+          `why: ${stepReason(result, refusal, name, step.channel, holder)}`,
+          ...note,
+          ...doneLine(now),
+          ...(held.length > 0 ? [`in effect all the same: ${held.map(pendingLabel).join(", ")} (the mailbox has it as the line asks: agent-mail saves a change before it answers, or it was so before)`] : []),
+        ];
         // Before agent-mail 2.6 the session's own server keeps the lock while it lives, and only
         // it can change the subscriptions then. A holder that this Pi did not start is another
-        // reader, which no call of the agent's can pass: that is a refusal like any other.
-        if (result.code === NOT_READER && !this.native && holder !== "other" && refusal.kind !== "busy" && refusal.kind !== "turn_lock") {
-          return this.handOver(name, left, before(), refusal, holder);
+        // reader, which no call of the agent's can pass, and a lock file that cannot be opened
+        // is held by no one: those are refusals like any other.
+        const maybeServer = refusal.kind === "lock_held" || refusal.kind === "silent" || refusal.kind === "unrecognized";
+        if (result.code === NOT_READER && !this.native && holder !== "other" && maybeServer && open.length > 0) {
+          return this.handOver(name, head, open, refusal, holder);
         }
-        // A failed run is no proof that nothing changed: agent-mail saves a change before it
-        // answers. So what is in effect is read back from the mailbox, never taken from the exit.
-        await this.refresh();
-        if (this.stopped) return "agent-mail: stopped";
-        const now = this.stale ? null : this.status;
-        const head = [`agent-mail: ${step.op} +${step.channel} failed; the wiring stopped there.`, `why: ${stepReason(result, refusal, name, step.channel, holder)}`, ...before()];
         if (now === null) {
           return [
             ...head,
@@ -1228,24 +1280,20 @@ export class Controller {
             nextStep(result, refusal, name, step.channel, holder),
           ].join("\n");
         }
-        const held = left.filter((one) => stepHolds(now, one));
-        const open = left.filter((one) => !stepHolds(now, one));
-        return [
-          ...head,
-          ...(held.length > 0 ? [`in effect all the same: ${held.map(pendingLabel).join(", ")} (the mailbox has it as the line asks: agent-mail saves a change before it answers, or it was so before)`] : []),
-          ...(open.length > 0 ? [`not done: ${open.map(pendingLabel).join(", ")}`] : []),
-          nextStep(result, refusal, name, step.channel, holder),
-          this.details(),
-        ].join("\n");
+        return [...head, ...(open.length > 0 ? [`not done: ${open.map(pendingLabel).join(", ")}`] : []), nextStep(result, refusal, name, step.channel, holder), this.details()].join("\n");
       }
-      await this.refresh();
+      const now = await readBack();
       if (this.stopped) return "agent-mail: stopped";
+      const joined =
+        now === null
+          ? `${accepted.map((one) => one.label).join(", ")} (accepted, and not read back: agent-mail did not answer afterwards)`
+          : accepted.map((one) => effectLabel(now, one)).join(", ");
       // Mail that already waits: wake the agent for it now, as /mail check does.
       const woke = await this.check();
-      return [...note, `agent-mail: ${name} joined: ${done.join(", ")}`, woke].join("\n");
+      return [...note, `agent-mail: ${name} joined: ${joined}`, woke].join("\n");
     } catch (error) {
       this.fail(error);
-      return `agent-mail: /mailbox failed: ${cleanText(String(error), 160)}`;
+      return `agent-mail: /mailbox failed: ${errorKind(error)}`;
     }
   }
 
@@ -1305,18 +1353,17 @@ export class Controller {
   /**
    * Before agent-mail 2.6, with the name's reader lock held by this session's own agent-mail
    * server (HOLDER "own") or by a process that could not be identified ("unknown"): ask the agent
-   * to finish the join line through that server, which is in Pi for some minutes after the
-   * agent's last mail tool call. The notice says the server holds the lock only when that was
-   * established, and always names what is left.
+   * to finish the steps LEFT through that server, which is in Pi for some minutes after the
+   * agent's last mail tool call. HEAD is the notice so far: the step that failed, why, and what
+   * the mailbox has. The notice says that the server holds the lock only when that was
+   * established.
    */
-  private handOver(name: string, left: readonly JoinStep[], before: readonly string[], refusal: Refusal, holder: Holder): string {
+  private handOver(name: string, head: readonly string[], left: readonly JoinStep[], refusal: Refusal, holder: Holder): string {
     const calls = left.map((step) => step.call);
-    const rest = `not done yet: ${left.map(pendingLabel).join(", ")}`;
+    const steps = left.map(pendingLabel).join(", ");
     const pid = refusal.kind === "lock_held" ? refusal.pid : null;
     const own = holder === "own";
-    const who = own
-      ? `this session's own agent-mail server (process ${pid}, which this Pi started) holds the mailbox lock`
-      : `a process holds ${name}'s reader lock, most likely this session's own agent-mail server, which was not confirmed`;
+    const server = own ? "this session's own agent-mail server, which holds the lock" : "this session's own agent-mail server, which most likely holds the lock, though that was not confirmed";
     const note = own
       ? "the server lets go some minutes after the agent's last mail call; /mailbox then wires the line itself."
       : pid !== null
@@ -1324,10 +1371,10 @@ export class Controller {
         : `if /mailbox keeps answering this, another reader of ${name} may hold the lock (an \`agent-mail read\` or \`watch\` in a shell, or a second session with this name): stop that one, then run the same /mailbox line again.`;
     const hint = toolsHint(this.deps.toolNames());
     if (hint === null) {
-      return [`agent-mail: ${who}, and no agent-mail tool is in reach to ask it; try /mailbox again in a few minutes.`, ...before, rest, note, this.details()].join("\n");
+      return [...head, `not done yet: ${steps}. No agent-mail tool is in reach to ask ${server}; try /mailbox again in a few minutes.`, note, this.details()].join("\n");
     }
     if (!this.deps.isIdle()) {
-      return [`agent-mail: ${who}, and Pi is busy; run /mailbox again when the agent has settled.`, ...before, rest, note].join("\n");
+      return [...head, `not done yet: ${steps}. Pi is busy, so the agent was not asked to finish them through ${server}; run /mailbox again when the agent has settled.`, note].join("\n");
     }
     const text =
       `agent-mail: John ran /mailbox for ${name}. ${own ? "This session's own agent-mail server holds the mailbox lock" : "A process holds this session's mailbox lock, most likely its own agent-mail server"}, so finish the wiring through it. ` +
@@ -1338,12 +1385,11 @@ export class Controller {
       this.deps.sendWake(text, { display: true, details: { name, direct: 0, channel: 0, digest: "" } });
     } catch (error) {
       this.fail(error);
-      return [`agent-mail: ${who}, and the agent could not be asked to finish; try /mailbox again in a few minutes.`, ...before, rest, note].join("\n");
+      return [...head, `not done yet: ${steps}. The agent could not be asked to finish them through ${server}; try /mailbox again in a few minutes.`, note].join("\n");
     }
     return [
-      `agent-mail: ${who}, so the agent was asked to finish the wiring (${calls.length} ${calls.length === 1 ? "call" : "calls"}).`,
-      ...before,
-      `asked of the agent: ${left.map(pendingLabel).join(", ")}; its answer says what each call did, and /mail shows the result.`,
+      ...head,
+      `asked of the agent: ${steps} (${calls.length} ${calls.length === 1 ? "call" : "calls"}, through ${server}); its answer says what each call did, and /mail shows the result.`,
       note,
     ].join("\n");
   }
@@ -1361,7 +1407,7 @@ export class Controller {
       return await this.every(args.trim().toLowerCase());
     } catch (error) {
       this.fail(error);
-      return `agent-mail: /mailbox-check failed: ${cleanText(String(error), 160)}`;
+      return `agent-mail: /mailbox-check failed: ${errorKind(error)}`;
     }
   }
 
