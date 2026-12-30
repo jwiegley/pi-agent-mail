@@ -10,8 +10,8 @@ reads and delivers itself, with no receive call; a receive the model tries
 anyway, blocked; the other mail tools through the real pi-mcp-adapter beside
 the extension's lock; the bash guard; /mail; a session replacement; /mailbox
 NAME in a session whose title is reserved; a /mailbox line that names a
-channel that does not exist, refused with agent-mail's own reason and wired
-once the channel is made; and that no doorbell outlives Pi.
+channel that does not exist, refused with the reason and the next step and
+wired once the channel is made; and that no doorbell outlives Pi.
 With an older agent-mail it checks the wake notice and the model's receive.
 
 Environment:
@@ -547,8 +547,8 @@ def legacy_run(program):
 
 
 def joining_run(program):
-    """/mailbox names a channel that does not exist: the notice gives agent-mail's own reason, what
-    was wired, what was not and what to type; once the channel exists the same line wires it."""
+    """/mailbox names a channel that does not exist: the notice gives the reason, what was wired,
+    what was not and what to type; once the channel exists the same line wires it."""
     with TemporaryDirectory() as root:
         mailbox = Mailbox(Path(root), program)
         mailbox.run("channel", "create", "fleet", "--purpose", "the default channel, which every join subscribes to")
@@ -559,10 +559,7 @@ def joining_run(program):
         said = pi.wait(notice("subscribe +treasury-fleet failed"), "the refused join")["message"]
         lines = said.split("\n")
         ok(lines[0] == "agent-mail: subscribe +treasury-fleet failed; the wiring stopped there.", f"the step is not named: {lines[0]}")
-        ok(
-            lines[1] == "why: agent-mail exited 1: there is no channel +treasury-fleet; agent-mail channel create makes one",
-            f"agent-mail's reason is not shown: {lines[1]}",
-        )
+        ok(lines[1] == "why: agent-mail exited 1: there is no channel +treasury-fleet", f"the reason is not shown: {lines[1]}")
         ok(lines[2] == "done before it: dropped +notes, +fleet, ++ops", f"what was done is wrong: {lines[2]}")
         ok(lines[3] == "not done: +treasury-fleet", f"what was not done is wrong: {lines[3]}")
         ok(

@@ -57,9 +57,11 @@ export interface RunResult {
   signal: string | null;
   stdout: string;
   /**
-   * What agent-mail wrote to standard error, at most RUN_MAX_STDERR bytes: its own words for a
-   * refusal (a missing channel, a lock's holder, a usage error). Never mail: agent-mail prints
-   * mail only on standard output. Empty for a handover read, whose standard error is not kept.
+   * What agent-mail wrote to standard error, at most RUN_MAX_STDERR bytes: its words for a
+   * refusal (a missing channel, a lock's holder, a usage error). They are written for a person
+   * at a shell and can repeat a settings value or a path, so they are never shown or logged as
+   * they are: parseRefusal reads the kind of refusal from them, and only that is used. Empty
+   * for a handover read, whose standard error is not kept.
    */
   stderr: string;
   timedOut: boolean;

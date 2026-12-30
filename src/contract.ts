@@ -293,6 +293,84 @@ export function parseTaken(text: string): TakenResult {
   }
 }
 
+/**
+ * Why a subscribe or an unsubscribe was refused, as far as this extension may show it. agent-mail
+ * words a refusal for a person at a shell, and its text can repeat a settings value, a path or
+ * whatever an exception held. So none of that text is ever shown: a refusal is matched against
+ * the forms agent-mail is known to write, and only the kind, and the numbers and names that a
+ * strict pattern admits, leave here. Anything else is "unrecognized".
+ */
+export type Refusal =
+  | { kind: "no_channel" }
+  | { kind: "not_channel" }
+  | { kind: "reserved_channel" }
+  | { kind: "invalid_channel" }
+  | { kind: "pinned" }
+  | { kind: "too_many"; have: number; most: number }
+  /** Another process holds the name's reader lock; PID and HOST when the lock's line names them. */
+  | { kind: "lock_held"; pid: number | null; host: string | null; session: number | null }
+  /** A process of this same session has the name's turn: it reads or writes the mail just now. */
+  | { kind: "busy" }
+  | { kind: "turn_lock" }
+  | { kind: "not_session" }
+  | { kind: "unknown_option"; option: string }
+  | { kind: "mailbox"; what: "missing" | "unreadable" | "unwritable" | "not_mailbox" | "unsafe" }
+  | { kind: "settings" }
+  | { kind: "runtime_dir" }
+  | { kind: "output" }
+  /** A Python traceback: the exception's class and nothing of its text. */
+  | { kind: "crash"; error: string }
+  | { kind: "silent" }
+  | { kind: "unrecognized" };
+
+const literal = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/**
+ * Read what a failed `agent-mail subscribe NAME CHANNEL` or `unsubscribe NAME CHANNEL` wrote to
+ * standard error (see Refusal). NAME and CHANNEL are the ones the command was given: a line
+ * about any other name or channel is not recognized.
+ */
+export function parseRefusal(stderr: string, name: string, channel: string): Refusal {
+  const lines = stderr
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line !== "");
+  if (lines.length === 0) return { kind: "silent" };
+  const own = lines.filter((line) => line.startsWith("agent-mail: ")).pop();
+  if (own === undefined) {
+    const crash = lines[0] === "Traceback (most recent call last):" ? /^([A-Za-z_][A-Za-z0-9_.]{0,80})(?::|$)/.exec(lines[lines.length - 1] as string) : null;
+    return crash ? { kind: "crash", error: crash[1] as string } : { kind: "unrecognized" };
+  }
+  const text = own.replace(/^agent-mail: (?:error: )?/, "");
+  const [n, c] = [literal(name), literal(channel)];
+  const is = (pattern: string): RegExpExecArray | null => new RegExp(pattern).exec(text);
+  let m: RegExpExecArray | null;
+  if (is(`^there is no channel \\+${c}; `)) return { kind: "no_channel" };
+  if (is(`^\\+${c} is not a channel: `)) return { kind: "not_channel" };
+  if (is(`^the channel name '${c}' is reserved$`)) return { kind: "reserved_channel" };
+  if (is("^invalid channel name ")) return { kind: "invalid_channel" };
+  if (is(`^\\+${c} is pinned in the settings, `)) return { kind: "pinned" };
+  if ((m = is(`^${n} already has ([0-9]{1,4}) subscriptions; at most ([0-9]{1,4})$`))) return { kind: "too_many", have: Number(m[1]), most: Number(m[2]) };
+  if ((m = is(`^another reader of ${n} holds its lock \\(([0-9]{1,10})@([a-z0-9][a-z0-9.-]{0,62})(?: session ([0-9]{1,10}))?\\)`))) {
+    return { kind: "lock_held", pid: Number(m[1]), host: m[2] as string, session: m[3] === undefined ? null : Number(m[3]) };
+  }
+  if (is(`^another reader of ${n} holds its lock `)) return { kind: "lock_held", pid: null, host: null, session: null };
+  if (is(`^another agent-mail process of this session is reading ${n}'s mail`)) return { kind: "busy" };
+  if (is(`^cannot take ${n}'s turn lock: `)) return { kind: "turn_lock" };
+  if (is("^--session [0-9]{1,10} is not the process that started this command$")) return { kind: "not_session" };
+  if ((m = is("^unrecognized arguments: (--[a-z][a-z-]{0,30})(?: |$)"))) return { kind: "unknown_option", option: m[1] as string };
+  if (is("^mailbox .+ does not exist$")) return { kind: "mailbox", what: "missing" };
+  if (is("^mailbox .+ cannot be read \\(")) return { kind: "mailbox", what: "unreadable" };
+  if (is("^mailbox .+ cannot be written; ")) return { kind: "mailbox", what: "unwritable" };
+  if (is(" is not an agent-mail (?:2 )?mailbox[ :(]")) return { kind: "mailbox", what: "not_mailbox" };
+  if (is("; agent-mail uses only real directories inside the mailbox, ")) return { kind: "mailbox", what: "unsafe" };
+  if (is("^(?:cannot use the runtime directory|the runtime directory) ")) return { kind: "runtime_dir" };
+  if (is("^the output failed")) return { kind: "output" };
+  // A settings refusal quotes the value it refuses, and a config refusal the file's own words.
+  if (is("^(?:--[a-z-]+|[A-Z][A-Z0-9_]*|\\S+ in \\S.*) is .+; ") || is("^cannot read \\S") || is(": unknown key ") || is(" is not a JSON object$")) return { kind: "settings" };
+  return { kind: "unrecognized" };
+}
+
 /** True when VERSION (agent-mail's "2.6.0") is at least MAJOR.MINOR. */
 export function versionAtLeast(version: string, major: number, minor: number): boolean {
   const match = /^(\d{1,4})\.(\d{1,4})\.\d{1,4}$/.exec(version);

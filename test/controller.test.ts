@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { type Config, Controller, type Deps, parseJoinLine, type ProcessSlot, saidReason, type WakeDetails } from "../src/controller.ts";
+import { type Config, Controller, type Deps, parseJoinLine, type ProcessSlot, type WakeDetails } from "../src/controller.ts";
 import type { Handover, RunResult } from "../src/process.ts";
 
 const RING = (name = "pi", direct = 1, channel = 2, digest = "0123456789ab") =>
@@ -1049,33 +1049,40 @@ describe("/mailbox: the join line, wired by the extension", () => {
 
   const said = (stderr: string, code = 1): RunResult => ({ ...ok("", code), stderr });
   const NO_CHANNEL = "agent-mail: there is no channel +nope; agent-mail channel create makes one\n";
+  const DOCTOR = "`agent-mail doctor pi` in a shell says what is wrong with the mailbox and the settings in agent-mail's own words, and writes nothing";
+  const AGAIN = "run the same /mailbox line again: what is already done stays as it is";
+  type Sub = (typeof CHANNELS)[number];
+  /**
+   * A mailbox as agent-mail keeps it: a step that succeeds changes what pending answers, and
+   * `answer` may refuse a step, with `saved` true when agent-mail saved the change all the same.
+   */
+  const keeping = (answer: (args: string[]) => { result: RunResult; saved?: boolean } | undefined, version = "2.3.0", pending: () => RunResult | undefined = () => undefined) => {
+    const subs = new Map<string, Sub>(CHANNELS.map((channel) => [channel.name, channel]));
+    return fullScript((args) => {
+      if (args[0] === "subscribe" || args[0] === "unsubscribe") {
+        const refused = answer(args);
+        if (refused === undefined || refused.saved) {
+          if (args[0] === "unsubscribe") subs.delete(args[2] as string);
+          else subs.set(args[2] as string, { name: args[2] as string, unread: 0, wake: args.includes("--wake"), write: args.includes("--write"), pinned: false, missing: false });
+        }
+        return refused?.result ?? ok("done\n");
+      }
+      if (args.includes("json")) return pending() ?? json(status({ agent_mail: version, channels: [...subs.values()].sort((x, y) => x.name.localeCompare(y.name)) }));
+      return undefined;
+    });
+  };
+  const refuse = (channel: string, result: RunResult, saved = false) => (args: string[]) => (args[2] === channel ? { result, saved } : undefined);
 
-  test("a refusal gives agent-mail's own reason, what was done, what was not, and what to do next", async () => {
-    // The mailbox as agent-mail keeps it: each step that succeeds changes what pending answers.
-    const subs = new Map(CHANNELS.map((channel) => [channel.name, channel]));
-    const h = harness(
-      fullScript((args) => {
-        if (args[0] === "unsubscribe") {
-          subs.delete(args[2] as string);
-          return ok("done\n");
-        }
-        if (args[0] === "subscribe") {
-          if (args[2] === "nope") return said(NO_CHANNEL);
-          subs.set(args[2] as string, { name: args[2] as string, unread: 0, wake: args.includes("--wake"), write: args.includes("--write"), pinned: false, missing: false });
-          return ok("done\n");
-        }
-        if (args.includes("json")) return json(status({ channels: [...subs.values()].sort((a, b) => a.name.localeCompare(b.name)) }));
-        return undefined;
-      }),
-    );
+  test("a refusal names the step, why, what was done, what was not, and what to do next", async () => {
+    const h = harness(keeping(refuse("nope", said(NO_CHANNEL))));
     await h.controller.start("tui");
     const lines = (await h.controller.mailbox("pi ++a +nope !+b")).split("\n");
     expect(lines.slice(0, 5)).toEqual([
       "agent-mail: subscribe +nope failed; the wiring stopped there.",
-      "why: agent-mail exited 1: there is no channel +nope; agent-mail channel create makes one",
+      "why: agent-mail exited 1: there is no channel +nope",
       "done before it: dropped +old, +fleet, ++a",
       "not done: +nope, !+b",
-      'next: in a shell, `agent-mail channels` lists the channels that exist. If +nope is not among them, check its spelling, or make it with `agent-mail channel create nope --purpose "TEXT"`; then run the same /mailbox line again: what is already done stays as it is.',
+      `next: in a shell, \`agent-mail channels\` lists the channels that exist. If +nope is not among them, check its spelling, or make it with \`agent-mail channel create nope --purpose "TEXT"\`; then ${AGAIN}.`,
     ]);
     // The details under it are read after the failure: +a is there, +old is gone, +b never was.
     const details = lines.slice(5).join("\n");
@@ -1085,62 +1092,168 @@ describe("/mailbox: the join line, wired by the extension", () => {
     expect(wiring(h).some((line) => line.startsWith("subscribe pi b"))).toBe(false);
   });
 
-  test("a refusal with no reason says so, and still names the step and the next one", async () => {
-    const h = harness(joining((args) => (args[0] === "subscribe" && args[2] === "nope" ? refused(1) : undefined)));
+  test("a refusal with no reason says so, and still names the step and where to read more", async () => {
+    const h = harness(keeping(refuse("nope", refused(1))));
     await h.controller.start("tui");
     const text = await h.controller.mailbox("pi +nope");
-    expect(text).toContain("agent-mail: subscribe +nope failed; the wiring stopped there.\nwhy: agent-mail exited 1 and gave no reason\n");
+    expect(text).toContain("agent-mail: subscribe +nope failed; the wiring stopped there.\nwhy: agent-mail exited 1: it gave no reason\n");
     expect(text).toContain("not done: +nope\n");
-    expect(text).toContain("next: in a shell, `agent-mail channels` lists the channels that exist.");
+    expect(text).toContain(`next: ${DOCTOR}. Put that right, then ${AGAIN}.`);
   });
 
-  test("the reason shown is one cleaned, bounded line of agent-mail's standard error", () => {
-    expect(saidReason(said(""))).toBeNull();
-    expect(saidReason(said("\n  \n"))).toBeNull();
-    expect(saidReason(said("agent-mail: warning: first\nagent-mail: the last line\nnot its own line\n"))).toBe("the last line");
-    // A crash names its kind and never its text, which could quote what agent-mail was handling.
-    expect(saidReason(said('Traceback (most recent call last):\n  File "x", line 1\nKeyError: \'text of a message\'\n'))).toBe("an internal error of agent-mail (KeyError)");
-    expect(saidReason(said("some words that are not agent-mail's\n"))).toBeNull();
-    expect(saidReason(said("agent-mail: error: unrecognized arguments: --session\n"))).toBe("unrecognized arguments: --session");
-    expect(saidReason(said("agent-mail: \u001b[31mred\u001b[0m and\ta\u0007bell\r\n"))).toBe("red and a bell");
-    const long = saidReason(said(`agent-mail: ${"x".repeat(5000)}\n`)) as string;
-    expect(long.length).toBe(300);
-    expect(long.endsWith("…")).toBe(true);
+  test("nothing agent-mail wrote is repeated: no settings value, no path, no unknown text, no exception text", async () => {
+    const SECRET = "hunter2-sk-ant-0123456789abcdefghij";
+    const cases: Array<[string, string]> = [
+      [`agent-mail: max_bytes in /h/${SECRET}/config.json is '${SECRET}'; it must be a whole number from 1000 to 24000\n`, "why: agent-mail exited 1: agent-mail refuses its own settings (the config file or a value in it; it is not shown here)"],
+      [`agent-mail: AGENT_MAIL_POLL is '${SECRET}'; it must be a number from 0.2 to 60\n`, "why: agent-mail exited 1: agent-mail refuses its own settings (the config file or a value in it; it is not shown here)"],
+      [`agent-mail: cannot read /h/config.json: Expecting value: ${SECRET}\n`, "why: agent-mail exited 1: agent-mail refuses its own settings (the config file or a value in it; it is not shown here)"],
+      [`agent-mail: mailbox /h/${SECRET} does not exist\n`, "why: agent-mail exited 1: the mailbox directory does not exist"],
+      [`agent-mail: a new kind of refusal that quotes ${SECRET}\n`, "why: agent-mail exited 1: it gave a reason that this extension does not recognize, so it is not shown here"],
+      [`${SECRET} on a line that is not agent-mail's\n`, "why: agent-mail exited 1: it gave a reason that this extension does not recognize, so it is not shown here"],
+      [`Traceback (most recent call last):\n  File "/h/${SECRET}", line 1\nKeyError: '${SECRET}'\n`, "why: agent-mail exited 1: an internal error of agent-mail (KeyError)"],
+      // A line about another channel or another name is not this step's reason.
+      [`agent-mail: there is no channel +${SECRET}; agent-mail channel create makes one\n`, "why: agent-mail exited 1: it gave a reason that this extension does not recognize, so it is not shown here"],
+    ];
+    for (const [stderr, why] of cases) {
+      const h = harness(keeping(refuse("a", said(stderr))));
+      await h.controller.start("tui");
+      const text = await h.controller.mailbox("pi +a");
+      expect(text).toContain(`agent-mail: subscribe +a failed; the wiring stopped there.\n${why}\n`);
+      expect(text).toContain(`next: ${DOCTOR}. Put that right, then ${AGAIN}.`);
+      expect(text).not.toContain(SECRET);
+      expect(text).not.toContain("/h/");
+    }
   });
 
   test("the next step follows how the step failed", async () => {
+    const RELOAD = "/reload this Pi session, and restart it if /mail still names the old agent-mail version";
     const cases: Array<[RunResult, string, string]> = [
-      [said("agent-mail: another reader of pi holds its lock (pid 7)\n", 4), "why: agent-mail exited 4: another reader of pi holds its lock (pid 7)", "next: another process holds pi's reader lock."],
-      [said("usage: agent-mail subscribe\nagent-mail: error: unrecognized arguments: --session 4242\n", 2), "why: agent-mail exited 2: unrecognized arguments: --session 4242", "next: this agent-mail did not accept the command"],
-      [{ ...ok("", 0), code: null, spawnError: "spawn ENOENT" }, "why: agent-mail could not run (spawn ENOENT)", "next: /reload this Pi session"],
-      [{ ...ok("", 0), code: null, signal: "SIGKILL" }, "why: agent-mail exited SIGKILL and gave no reason", "next: in a shell, `agent-mail channels` lists the channels that exist."],
-      [{ ...ok("", 0), code: null, timedOut: true }, "why: agent-mail did not answer within 10 s", "next: run the same /mailbox line again: what is already done stays as it is. If it fails the same way, run `agent-mail channels` in a shell to see whether the mailbox answers."],
+      [
+        said("agent-mail: another reader of pi holds its lock (7@hera session 99); if that is your MCP server, use its receive and subscribe tools\n", 4),
+        "why: agent-mail exited 4: process 7 on hera holds pi's reader lock, for the session of process 99",
+        `next: \`ps -p 7 -o pid,ppid,lstart,command\` in a shell shows the holder. If it is this session's own agent-mail server or doorbell, left from before a switch, /reload this Pi session, and restart it if the same process still holds the lock. If it is another reader of pi (an \`agent-mail read\` or \`watch\` in a shell, or a second session with this name), stop that one. Then ${AGAIN}.`,
+      ],
+      [said("agent-mail: another reader of pi holds its lock (unknown (Permission denied))\n", 4), "why: agent-mail exited 4: another process holds pi's reader lock", "next: If it is this session's own agent-mail server or doorbell, left from before a switch, /reload this Pi session"],
+      [
+        said("agent-mail: another agent-mail process of this session is reading pi's mail; try again shortly\n", 4),
+        "why: agent-mail exited 4: another agent-mail process of this session has pi's mail in hand just now",
+        `next: wait a moment, then ${AGAIN}. This session's own agent-mail was reading or writing pi's mail.`,
+      ],
+      [
+        said("usage: agent-mail subscribe\nagent-mail: error: unrecognized arguments: --session 4242\n", 2),
+        "why: agent-mail exited 2: this agent-mail does not know the option --session",
+        `next: this agent-mail and this extension are of different versions (/mail names agent-mail's): ${RELOAD}; then ${AGAIN}.`,
+      ],
+      [said("agent-mail: pi already has 20 subscriptions; at most 20\n"), "why: agent-mail exited 1: pi already has 20 subscriptions, and agent-mail allows 20", "next: name fewer topics"],
+      [said("agent-mail: the channel name 'a' is reserved\n"), "why: agent-mail exited 1: the channel name a is reserved", "next: choose another channel name"],
+      [said("agent-mail: +a is not a channel: it is not our directory holding .agent-mail-channel\n"), "why: agent-mail exited 1: the mailbox's +a is not a channel (a symlink, not this user's, or without its marker)", "next: `agent-mail doctor` in a shell names what is wrong with +a, and writes nothing."],
+      [{ ...ok("", 0), code: null, spawnError: "spawn ENOENT" }, "why: agent-mail could not run (spawn ENOENT)", `next: /reload this Pi session, since a switch may have replaced the agent-mail program it runs; then ${AGAIN}.`],
+      [{ ...ok("", 0), code: null, signal: "SIGKILL" }, "why: agent-mail exited SIGKILL: it gave no reason", `next: ${DOCTOR}.`],
+      [{ ...ok("", 0), code: null, timedOut: true }, "why: agent-mail did not answer within 10 s", `next: wait a moment, then ${AGAIN}. A step waits while this session's own agent-mail has pi's mail in hand (a delivery that Pi has not taken yet). If it fails the same way, ${DOCTOR}.`],
     ];
     for (const [result, why, next] of cases) {
-      const h = harness(
-        fullScript((args) => {
-          if (args[0] === "subscribe") return args[2] === "a" ? result : ok("done\n");
-          if (args.includes("json")) return json(status({ agent_mail: "2.6.0" }));
-          return undefined;
-        }),
-      );
+      const h = harness(keeping(refuse("a", result), "2.6.0"));
       await h.controller.start("tui");
       const pending = h.controller.mailbox("pi +a");
       for (let i = 0; i < 8; i++) await h.advance(500);
       const text = await pending;
       expect(text).toContain("agent-mail: subscribe +a failed; the wiring stopped there.");
-      expect(text).toContain(why);
-      expect(text).toContain("done before it: +fleet");
+      expect(text).toContain(`${why}\n`);
+      expect(text).toContain("done before it: dropped +old, +fleet\nnot done: +a\n");
       expect(text).toContain(next);
     }
   });
 
+  test("a step that failed after agent-mail saved it is reported as in effect, from the mailbox and not from the exit", async () => {
+    // agent-mail saves a subscription before it prints its answer, so a failed output (status 3) leaves it in effect.
+    const h = harness(keeping(refuse("a", said("agent-mail: the output failed\n", 3), true)));
+    await h.controller.start("tui");
+    const lines = (await h.controller.mailbox("pi ++a +b")).split("\n");
+    expect(lines.slice(0, 6)).toEqual([
+      "agent-mail: subscribe +a failed; the wiring stopped there.",
+      "why: agent-mail exited 3: agent-mail could not print its answer",
+      "done before it: dropped +old, +fleet",
+      "in effect all the same: ++a (the mailbox has it as the line asks: agent-mail saves a change before it answers, or it was so before)",
+      "not done: +b",
+      `next: ${AGAIN}.`,
+    ]);
+    expect(lines.slice(6).join("\n")).toContain("+a: 0 waiting (wake)");
+    expect(wiring(h).some((line) => line.startsWith("subscribe pi b"))).toBe(false);
+  });
+
+  test("a later step that the mailbox already has is not called undone, and one with other flags is", async () => {
+    // The mailbox has +kept quiet and +fleet with wakes, as the line asks; +old has its write flag but also wakes, which the line does not ask.
+    const h = harness(keeping(refuse("nope", said(NO_CHANNEL))));
+    await h.controller.start("tui");
+    const text = await h.controller.mailbox("pi +nope +kept ++fleet !+old");
+    expect(text).toContain("in effect all the same: +kept, ++fleet (");
+    expect(text).toContain("not done: +nope, !+old\n");
+    expect(text).not.toContain("done before it");
+  });
+
+  test("when agent-mail does not answer after a failure, the notice claims nothing about what took effect", async () => {
+    let broken = false;
+    const h = harness(
+      keeping(
+        (args) => {
+          if (args[2] !== "a") return undefined;
+          broken = true;
+          return { result: said("agent-mail: the output failed\n", 3), saved: true };
+        },
+        "2.3.0",
+        () => (broken ? { ...ok(""), code: null, timedOut: true } : undefined),
+      ),
+    );
+    await h.controller.start("tui");
+    const text = await h.controller.mailbox("pi +a +b");
+    expect(text.split("\n").slice(0, 5)).toEqual([
+      "agent-mail: subscribe +a failed; the wiring stopped there.",
+      "why: agent-mail exited 3: agent-mail could not print its answer",
+      "done before it: dropped +old, +fleet",
+      "not checked: agent-mail did not answer afterwards, so whether +a, +b took effect is not known; /mail shows the subscriptions once it answers.",
+      `next: ${AGAIN}.`,
+    ]);
+    expect(text).not.toContain("not done:");
+    expect(text).not.toContain("in effect");
+  });
+
   test("a failed drop is named as an unsubscribe, with what was left undone", async () => {
-    const h = harness(joining((args) => (args[0] === "unsubscribe" ? said("agent-mail: +old is pinned in the settings, so it cannot be unsubscribed\n") : undefined)));
+    const h = harness(keeping((args) => (args[0] === "unsubscribe" ? { result: said("agent-mail: +old is pinned in the settings, so it cannot be unsubscribed\n") } : undefined)));
     await h.controller.start("tui");
     const text = await h.controller.mailbox("pi +a");
-    expect(text).toContain("agent-mail: unsubscribe +old failed; the wiring stopped there.\nwhy: agent-mail exited 1: +old is pinned in the settings, so it cannot be unsubscribed\nnot done: drop +old, +fleet, +a\nnext: put right what agent-mail names above, then run the same /mailbox line again");
+    expect(text).toContain(
+      `agent-mail: unsubscribe +old failed; the wiring stopped there.\nwhy: agent-mail exited 1: +old is pinned in agent-mail's settings, so it cannot be dropped\nnot done: drop +old, +fleet, +a\nnext: a pinned channel stays until its pin leaves agent-mail's settings. To go on, ${AGAIN}.`,
+    );
     expect(text).not.toContain("done before it");
+  });
+
+  test("before agent-mail 2.6, a held lock names what is left and its holder, whoever was asked", async () => {
+    const HELD = said("agent-mail: another reader of pi holds its lock (812@hera); if that is your MCP server, use its receive and subscribe tools\n", 4);
+    const PS = "the lock's holder is process 812 on hera: `ps -p 812 -o pid,ppid,lstart,command` in a shell shows whether it is this session's own agent-mail server, which lets go some minutes after the agent's last mail call, or another reader of pi, which must be stopped before /mailbox can wire anything.";
+    const join = async (prepare: (h: ReturnType<typeof harness>) => void, result = HELD) => {
+      const h = harness(keeping(refuse("a", result)));
+      await h.controller.start("tui");
+      prepare(h);
+      const pending = h.controller.mailbox("pi +a !+b");
+      for (let i = 0; i < 8; i++) await h.advance(500);
+      return { h, text: await pending };
+    };
+    const asked = await join(() => {});
+    expect(asked.text.split("\n")).toEqual([
+      "agent-mail: this session's own agent-mail server holds the mailbox lock, so the agent was asked to finish the wiring (2 calls).",
+      "done before it: dropped +old, +fleet",
+      "asked of the agent: +a, !+b; its answer says what each call did, and /mail shows the result.",
+      PS,
+    ]);
+    expect(asked.h.wakes.length).toBe(1);
+    const busy = await join((h) => h.setIdle(false));
+    expect(busy.text).toContain("Pi is busy; run /mailbox again when the agent has settled.\ndone before it: dropped +old, +fleet\nnot done yet: +a, !+b\n" + PS);
+    expect(busy.h.wakes.length).toBe(0);
+    const toolless = await join((h) => h.setTools(["read", "bash"]));
+    expect(toolless.text).toContain("no agent-mail tool is in reach to ask it; try /mailbox again in a few minutes.\ndone before it: dropped +old, +fleet\nnot done yet: +a, !+b\n" + PS);
+    // A lock whose line names no process: the notice still says that it may be another reader's.
+    const unnamed = await join((h) => h.setIdle(false), refused(4));
+    expect(unnamed.text).toContain("not done yet: +a, !+b\nif /mailbox keeps answering this, another reader of pi may hold the lock (an `agent-mail read` or `watch` in a shell, or a second session with this name): stop that one, then run the same /mailbox line again.");
   });
 
   test("mail that already waits wakes the agent once the topics are wired", async () => {

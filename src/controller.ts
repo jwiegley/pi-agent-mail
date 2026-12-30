@@ -15,11 +15,13 @@
 import {
   cleanText,
   isMailName,
+  parseRefusal,
   parseRingLine,
   parseStatus,
   parseTaken,
   versionAtLeast,
   type MailStatus,
+  type Refusal,
   type Ring,
   type StatusResult,
 } from "./contract.ts";
@@ -106,7 +108,6 @@ export const MAILBOX_USAGE = "usage: /mailbox [NAME] [+topic | ++topic | !+topic
 const SPEC_RE = /^(!?)(\+\+?)([a-z0-9](?:[a-z0-9.]|-(?!-))*)$/;
 /** agent-mail's exit status when another process holds the name's reader lock. */
 const NOT_READER = 4;
-const USAGE_EXIT = 2;
 /** agent-mail's largest --max-bytes. */
 const READ_MAX_BYTES = 24_000;
 const NO_NAME = "no mailbox name for this session";
@@ -170,68 +171,147 @@ const LOG_HINT = "see ~/.local/state/agent-mail/log";
 const REFRESHING: ReadonlySet<AgentMailOp> = new Set(["receive", "reread", "subscribe", "unsubscribe", "send"]);
 const MAX_TRACKED_CALLS = 64;
 
-const REASON_MAX = 300;
-
-/**
- * agent-mail's own reason for a failed run, cleaned for display: the last line it wrote to
- * standard error under its own name ("agent-mail: ...", which is how it words every refusal and
- * every usage error), without that prefix. Of anything else only the kind is kept: a Python
- * traceback gives the exception's name and never its text, which could quote what was being
- * handled. Null when it wrote nothing of either sort.
- */
-export function saidReason(result: RunResult): string | null {
-  const lines = result.stderr
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line !== "");
-  const own = lines.filter((line) => line.startsWith("agent-mail: ")).pop();
-  if (own !== undefined) {
-    const reason = cleanText(own.replace(/^agent-mail: (error: )?/, ""), REASON_MAX);
-    return reason === "" ? null : reason;
-  }
-  const crash = /^([A-Za-z_][\w.]{0,80}):/.exec(lines.pop() ?? "");
-  return crash ? `an internal error of agent-mail (${crash[1]})` : null;
-}
-
 function describeFailure(result: RunResult, parsed: StatusResult | null): string {
   if (result.spawnError) return `agent-mail could not run (${cleanText(result.spawnError, 80)})`;
   if (result.timedOut) return "agent-mail did not answer within 10 s";
   if (result.truncated) return "agent-mail's answer was too long";
   if (parsed?.kind === "error") return `${parsed.error.replace(/_/g, " ")}: ${parsed.problem}`;
   if (parsed?.kind === "invalid") return `agent-mail's answer was not understood (${parsed.reason})`;
-  const exit = `agent-mail exited ${result.code ?? result.signal ?? "oddly"}`;
-  const reason = saidReason(result);
-  return reason === null ? exit : `${exit}: ${reason}`;
+  return `agent-mail exited ${result.code ?? result.signal ?? "oddly"}`;
 }
 
-/** Why a /mailbox step failed. A run that exited without a word says so, so that no reason is not read as a lost one. */
-function describeStep(result: RunResult): string {
-  const why = describeFailure(result, null);
-  const silent = !result.spawnError && !result.timedOut && !result.truncated && saidReason(result) === null;
-  return silent ? `${why} and gave no reason` : why;
+/** One step of a /mailbox line: a subscription to drop, or a topic to subscribe as the line gives it. */
+interface JoinStep {
+  op: "subscribe" | "unsubscribe";
+  channel: string;
+  wake: boolean;
+  write: boolean;
+  /** As it is listed once done: "dropped +a", "!++a". */
+  label: string;
+  args: string[];
+  /** The same step as a call of the session's own agent-mail server. */
+  call: string;
 }
 
-const AGAIN = "then run the same /mailbox line again: what is already done stays as it is";
+/** The step as something still to do: "drop +a", "!++a". */
+const pendingLabel = (step: JoinStep): string => step.label.replace(/^dropped /, "drop ");
+
+/** True when the mailbox, as STATUS reads it, already is as STEP asks. */
+function stepHolds(status: MailStatus, step: JoinStep): boolean {
+  const now = status.channels.find((channel) => channel.name === step.channel);
+  if (step.op === "unsubscribe") return now === undefined;
+  return now !== undefined && !now.missing && now.wake === step.wake && now.write === step.write;
+}
+
+const MAILBOX_WHAT = {
+  missing: "the mailbox directory does not exist",
+  unreadable: "the mailbox directory cannot be read",
+  unwritable: "the mailbox directory cannot be written",
+  not_mailbox: "the directory agent-mail was given is not a mailbox",
+  unsafe: "agent-mail refuses the mailbox: a directory inside it is a symlink or not a directory",
+} as const;
+
+/**
+ * Why a /mailbox step's run failed, in this extension's own words. agent-mail's text is never
+ * repeated (see Refusal): a reason that is not recognized is said to be one, and the next step
+ * says where John can read it.
+ */
+function stepReason(result: RunResult, refusal: Refusal, name: string, channel: string): string {
+  if (result.spawnError || result.timedOut || result.truncated) return describeFailure(result, null);
+  const said = ((): string => {
+    switch (refusal.kind) {
+      case "no_channel":
+        return `there is no channel +${channel}`;
+      case "not_channel":
+        return `the mailbox's +${channel} is not a channel (a symlink, not this user's, or without its marker)`;
+      case "reserved_channel":
+        return `the channel name ${channel} is reserved`;
+      case "invalid_channel":
+        return `agent-mail does not accept ${channel} as a channel name`;
+      case "pinned":
+        return `+${channel} is pinned in agent-mail's settings, so it cannot be dropped`;
+      case "too_many":
+        return `${name} already has ${refusal.have} subscriptions, and agent-mail allows ${refusal.most}`;
+      case "lock_held":
+        return refusal.pid === null
+          ? `another process holds ${name}'s reader lock`
+          : `process ${refusal.pid} on ${refusal.host} holds ${name}'s reader lock${refusal.session === null ? "" : `, for the session of process ${refusal.session}`}`;
+      case "busy":
+        return `another agent-mail process of this session has ${name}'s mail in hand just now`;
+      case "turn_lock":
+        return `agent-mail could not take ${name}'s turn lock`;
+      case "not_session":
+        return "agent-mail did not accept this Pi process as the command's session";
+      case "unknown_option":
+        return `this agent-mail does not know the option ${refusal.option}`;
+      case "mailbox":
+        return MAILBOX_WHAT[refusal.what];
+      case "settings":
+        return "agent-mail refuses its own settings (the config file or a value in it; it is not shown here)";
+      case "runtime_dir":
+        return "agent-mail cannot use its runtime directory";
+      case "output":
+        return "agent-mail could not print its answer";
+      case "crash":
+        return `an internal error of agent-mail (${refusal.error})`;
+      case "silent":
+        return "it gave no reason";
+      case "unrecognized":
+        return "it gave a reason that this extension does not recognize, so it is not shown here";
+    }
+  })();
+  return `agent-mail exited ${result.code ?? result.signal ?? "oddly"}: ${said}`;
+}
+
+const AGAIN = "run the same /mailbox line again: what is already done stays as it is";
+const VERSIONS = "/reload this Pi session, and restart it if /mail still names the old agent-mail version";
 
 /** What John can do about a /mailbox step that failed: one line, chosen by how the run failed. */
-function nextStep(op: "subscribe" | "unsubscribe", name: string, channel: string, result: RunResult): string {
-  if (result.spawnError) return `next: /reload this Pi session, since a switch may have replaced the agent-mail program it runs; ${AGAIN}.`;
-  if (result.timedOut || result.truncated) {
-    return "next: run the same /mailbox line again: what is already done stays as it is. If it fails the same way, run `agent-mail channels` in a shell to see whether the mailbox answers.";
+function nextStep(result: RunResult, refusal: Refusal, name: string, channel: string): string {
+  const doctor = `\`agent-mail doctor ${name}\` in a shell says what is wrong with the mailbox and the settings in agent-mail's own words, and writes nothing`;
+  if (result.spawnError) return `next: /reload this Pi session, since a switch may have replaced the agent-mail program it runs; then ${AGAIN}.`;
+  if (result.timedOut) {
+    return `next: wait a moment, then ${AGAIN}. A step waits while this session's own agent-mail has ${name}'s mail in hand (a delivery that Pi has not taken yet). If it fails the same way, ${doctor}.`;
   }
-  if (result.code === NOT_READER) {
-    return `next: another process holds ${name}'s reader lock. Stop any second reader of ${name} on this host (an agent-mail read or watch in a shell, another session with this name), ${AGAIN}.`;
+  if (result.truncated) return `next: ${AGAIN}. If it fails the same way, ${doctor}.`;
+  switch (refusal.kind) {
+    case "no_channel":
+      return (
+        `next: in a shell, \`agent-mail channels\` lists the channels that exist. If +${channel} is not among them, check its spelling, ` +
+        `or make it with \`agent-mail channel create ${channel} --purpose "TEXT"\`; then ${AGAIN}.`
+      );
+    case "not_channel":
+      return `next: \`agent-mail doctor\` in a shell names what is wrong with +${channel}, and writes nothing. Never repair a channel directory by hand while other sessions read it: ask in your own session first. Then ${AGAIN}.`;
+    case "reserved_channel":
+    case "invalid_channel":
+      return "next: choose another channel name (lower-case letters, digits, dots and single hyphens), and run /mailbox with it.";
+    case "pinned":
+      return `next: a pinned channel stays until its pin leaves agent-mail's settings. To go on, ${AGAIN}.`;
+    case "too_many":
+      return "next: name fewer topics: a /mailbox line drops every subscription it does not name, except the default channel and pinned ones.";
+    case "lock_held": {
+      const who = refusal.pid === null ? "" : `\`ps -p ${refusal.pid} -o pid,ppid,lstart,command\` in a shell shows the holder. `;
+      return (
+        `next: ${who}If it is this session's own agent-mail server or doorbell, left from before a switch, /reload this Pi session, and restart it if the same process still holds the lock. ` +
+        `If it is another reader of ${name} (an \`agent-mail read\` or \`watch\` in a shell, or a second session with this name), stop that one. Then ${AGAIN}.`
+      );
+    }
+    case "busy":
+    case "turn_lock":
+      return `next: wait a moment, then ${AGAIN}. This session's own agent-mail was reading or writing ${name}'s mail.`;
+    case "not_session":
+    case "unknown_option":
+      return `next: this agent-mail and this extension are of different versions (/mail names agent-mail's): ${VERSIONS}; then ${AGAIN}.`;
+    case "output":
+      return `next: ${AGAIN}.`;
+    case "mailbox":
+    case "settings":
+    case "runtime_dir":
+    case "crash":
+    case "silent":
+    case "unrecognized":
+      return `next: ${doctor}. Put that right, then ${AGAIN}.`;
   }
-  if (result.code === USAGE_EXIT) {
-    return `next: this agent-mail did not accept the command, so it and this extension are of different versions; /reload this Pi session (/mail names the agent-mail version), ${AGAIN}.`;
-  }
-  if (op === "subscribe") {
-    return (
-      `next: in a shell, \`agent-mail channels\` lists the channels that exist. If +${channel} is not among them, check its spelling, ` +
-      `or make it with \`agent-mail channel create ${channel} --purpose "TEXT"\`; ${AGAIN}.`
-    );
-  }
-  return `next: put right what agent-mail names above, ${AGAIN}.`;
 }
 
 export class Controller {
@@ -1042,8 +1122,9 @@ export class Controller {
    * subscription it does not name is dropped, except the default channel and pinned ones; the
    * default channel is subscribed quietly; then each spec is subscribed with both flags given.
    * NAME, when given, must be the bound name: nothing is changed otherwise. A refusal stops the
-   * wiring at that step and says which step, agent-mail's own reason, what was done before it,
-   * what was not done, and what to do next. Never rejects.
+   * wiring at that step and says which step, why (in this extension's words, never agent-mail's
+   * text), what was done before it, what the mailbox shows of the rest, and what to do next.
+   * Never rejects.
    */
   async mailbox(args: string): Promise<string> {
     try {
@@ -1081,14 +1162,23 @@ export class Controller {
       const mine = this.native ? ["--session", String(this.deps.pid)] : [];
       const named = new Set(line.specs.map((spec) => spec.channel));
       const all = named.has(status.defaultChannel) ? line.specs : [{ channel: status.defaultChannel, wake: false, write: false }, ...line.specs];
-      type Step = { op: "subscribe" | "unsubscribe"; channel: string; label: string; args: string[]; call: string };
-      const steps: Step[] = [
+      const steps: JoinStep[] = [
         ...status.channels
           .filter((channel) => !keep.has(channel.name) && !channel.pinned)
-          .map((channel) => ({ op: "unsubscribe" as const, channel: channel.name, label: `dropped +${channel.name}`, args: ["unsubscribe", name, channel.name, ...mine], call: `unsubscribe {"channel": "${channel.name}"}` })),
+          .map((channel) => ({
+            op: "unsubscribe" as const,
+            channel: channel.name,
+            wake: false,
+            write: false,
+            label: `dropped +${channel.name}`,
+            args: ["unsubscribe", name, channel.name, ...mine],
+            call: `unsubscribe {"channel": "${channel.name}"}`,
+          })),
         ...all.map((spec) => ({
           op: "subscribe" as const,
           channel: spec.channel,
+          wake: spec.wake,
+          write: spec.write,
           label: `${spec.write ? "!" : ""}${spec.wake ? "++" : "+"}${spec.channel}`,
           args: ["subscribe", name, spec.channel, spec.wake ? "--wake" : "--no-wake", spec.write ? "--write" : "--no-write", ...mine],
           call: `subscribe {"channel": "${spec.channel}", "wake": ${spec.wake}, "write": ${spec.write}}`,
@@ -1100,21 +1190,35 @@ export class Controller {
         // Before agent-mail 2.6 the session's own server keeps the name's reader lock for as long
         // as it lives, which in Pi is some minutes after the agent's last mail tool call. Then
         // only that server can change the subscriptions: the rest goes to the agent, as tool calls.
-        if (result.code === NOT_READER && !this.native) return this.handOver(name, steps.slice(index).map((left) => left.call), before());
-        if (result.code !== 0) {
-          // The details below must show the subscriptions as the steps before this one left them.
-          await this.refresh();
-          if (this.stopped) return "agent-mail: stopped";
+        if (result.code === 0) {
+          done.push(step.label);
+          continue;
+        }
+        const refusal = parseRefusal(result.stderr, name, step.channel);
+        const left = steps.slice(index);
+        if (result.code === NOT_READER && !this.native) return this.handOver(name, left, before(), refusal);
+        // A failed run is no proof that nothing changed: agent-mail saves a change before it
+        // answers. So what is in effect is read back from the mailbox, never taken from the exit.
+        await this.refresh();
+        if (this.stopped) return "agent-mail: stopped";
+        const now = this.stale ? null : this.status;
+        const head = [`agent-mail: ${step.op} +${step.channel} failed; the wiring stopped there.`, `why: ${stepReason(result, refusal, name, step.channel)}`, ...before()];
+        if (now === null) {
           return [
-            `agent-mail: ${step.op} +${step.channel} failed; the wiring stopped there.`,
-            `why: ${describeStep(result)}`,
-            ...before(),
-            `not done: ${steps.slice(index).map((left) => left.label.replace(/^dropped /, "drop ")).join(", ")}`,
-            nextStep(step.op, name, step.channel, result),
-            this.details(),
+            ...head,
+            `not checked: agent-mail did not answer afterwards, so whether ${left.map(pendingLabel).join(", ")} took effect is not known; /mail shows the subscriptions once it answers.`,
+            nextStep(result, refusal, name, step.channel),
           ].join("\n");
         }
-        done.push(step.label);
+        const held = left.filter((one) => stepHolds(now, one));
+        const open = left.filter((one) => !stepHolds(now, one));
+        return [
+          ...head,
+          ...(held.length > 0 ? [`in effect all the same: ${held.map(pendingLabel).join(", ")} (the mailbox has it as the line asks: agent-mail saves a change before it answers, or it was so before)`] : []),
+          ...(open.length > 0 ? [`not done: ${open.map(pendingLabel).join(", ")}`] : []),
+          nextStep(result, refusal, name, step.channel),
+          this.details(),
+        ].join("\n");
       }
       await this.refresh();
       if (this.stopped) return "agent-mail: stopped";
@@ -1168,14 +1272,25 @@ export class Controller {
     return lines;
   }
 
-  /** Ask the agent to finish a join line through its own agent-mail server, which holds the lock. */
-  private handOver(name: string, calls: readonly string[], before: readonly string[]): string {
+  /**
+   * Before agent-mail 2.6, with the name's reader lock held: ask the agent to finish a join line
+   * through the session's own agent-mail server, which is the likely holder. Every answer names
+   * what is left and, when the lock's line gives it, the holder, since the lock may be another
+   * reader's and then no call of the agent's can finish the line.
+   */
+  private handOver(name: string, left: readonly JoinStep[], before: readonly string[], refusal: Refusal): string {
+    const calls = left.map((step) => step.call);
+    const rest = `not done yet: ${left.map(pendingLabel).join(", ")}`;
+    const holder =
+      refusal.kind === "lock_held" && refusal.pid !== null
+        ? `the lock's holder is process ${refusal.pid} on ${refusal.host}: \`ps -p ${refusal.pid} -o pid,ppid,lstart,command\` in a shell shows whether it is this session's own agent-mail server, which lets go some minutes after the agent's last mail call, or another reader of ${name}, which must be stopped before /mailbox can wire anything.`
+        : `if /mailbox keeps answering this, another reader of ${name} may hold the lock (an \`agent-mail read\` or \`watch\` in a shell, or a second session with this name): stop that one, then run the same /mailbox line again.`;
     const hint = toolsHint(this.deps.toolNames());
     if (hint === null) {
-      return ["agent-mail: this session's own agent-mail server holds the mailbox lock, and no agent-mail tool is in reach to ask it; try /mailbox again in a few minutes.", ...before, this.details()].join("\n");
+      return ["agent-mail: this session's own agent-mail server holds the mailbox lock, and no agent-mail tool is in reach to ask it; try /mailbox again in a few minutes.", ...before, rest, holder, this.details()].join("\n");
     }
     if (!this.deps.isIdle()) {
-      return ["agent-mail: this session's own agent-mail server holds the mailbox lock and Pi is busy; run /mailbox again when the agent has settled.", ...before].join("\n");
+      return ["agent-mail: this session's own agent-mail server holds the mailbox lock and Pi is busy; run /mailbox again when the agent has settled.", ...before, rest, holder].join("\n");
     }
     const text =
       `agent-mail: John ran /mailbox for ${name}. This session's own agent-mail server holds the mailbox lock, so finish the wiring through it. ` +
@@ -1186,9 +1301,14 @@ export class Controller {
       this.deps.sendWake(text, { display: true, details: { name, direct: 0, channel: 0, digest: "" } });
     } catch (error) {
       this.fail(error);
-      return ["agent-mail: this session's own agent-mail server holds the mailbox lock, and the agent could not be asked to finish; try /mailbox again in a few minutes.", ...before].join("\n");
+      return ["agent-mail: this session's own agent-mail server holds the mailbox lock, and the agent could not be asked to finish; try /mailbox again in a few minutes.", ...before, rest, holder].join("\n");
     }
-    return [`agent-mail: this session's own agent-mail server holds the mailbox lock, so the agent was asked to finish the wiring (${calls.length} ${calls.length === 1 ? "call" : "calls"}).`, ...before].join("\n");
+    return [
+      `agent-mail: this session's own agent-mail server holds the mailbox lock, so the agent was asked to finish the wiring (${calls.length} ${calls.length === 1 ? "call" : "calls"}).`,
+      ...before,
+      `asked of the agent: ${left.map(pendingLabel).join(", ")}; its answer says what each call did, and /mail shows the result.`,
+      holder,
+    ].join("\n");
   }
 
   private everyState(): string {

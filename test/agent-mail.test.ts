@@ -5,12 +5,11 @@
 
 import { afterAll, describe, expect, test } from "bun:test";
 import { type ChildProcess, execFileSync, spawn, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { parseRingLine, parseStatus, parseTaken, versionAtLeast } from "../src/contract.ts";
-import { saidReason } from "../src/controller.ts";
+import { parseRefusal, parseRingLine, parseStatus, parseTaken, versionAtLeast } from "../src/contract.ts";
 import { handoverAgentMail, runAgentMail, startDoorbell } from "../src/process.ts";
 
 const PROGRAM = process.env.PI_AGENT_MAIL_TEST_BIN;
@@ -225,8 +224,55 @@ describe.skipIf(!NATIVE)("agent-mail 2.6 as the extension's reader, for real", (
     expect(result.code).toBe(1);
     expect(result.stdout).toBe("");
     expect(result.stderr).toBe("agent-mail: there is no channel +treasury-fleet; agent-mail channel create makes one\n");
-    expect(saidReason(result)).toBe("there is no channel +treasury-fleet; agent-mail channel create makes one");
+    expect(parseRefusal(result.stderr, "nobody", "treasury-fleet")).toEqual({ kind: "no_channel" });
   });
+
+  test("the refusals of a real subscribe and unsubscribe are each read by their kind, and a settings value never leaves", async () => {
+    const run = (args: string[], extra: Record<string, string> = {}) => runAgentMail(PROGRAM as string, args, { env: env(extra) });
+    const kind = async (args: string[], extra: Record<string, string> = {}) => {
+      const result = await run(args, extra);
+      expect(result.code).not.toBe(0);
+      return parseRefusal(result.stderr, args[1] as string, args[2] as string);
+    };
+    am(["channel", "create", "wired", "--purpose", "a channel for the refusals"]);
+    mkdirSync(join(root, "mailbox", "+bare"));
+    expect(await kind(["subscribe", "joiner", "bare", ...mine])).toEqual({ kind: "not_channel" });
+    expect(await kind(["subscribe", "joiner", "all", ...mine])).toEqual({ kind: "reserved_channel" });
+    expect(await kind(["subscribe", "joiner", "Wired", ...mine])).toEqual({ kind: "invalid_channel" });
+    expect(await kind(["unsubscribe", "joiner", "wired", ...mine], { AGENT_MAIL_CHANNELS: "wired" })).toEqual({ kind: "pinned" });
+    expect(await kind(["subscribe", "joiner", "wired", "--session", "1"])).toEqual({ kind: "not_session" });
+    expect(await kind(["subscribe", "joiner", "wired", "--no-such-option"])).toEqual({ kind: "unknown_option", option: "--no-such-option" });
+    expect(await kind(["subscribe", "joiner", "wired", ...mine], { AGENT_MAIL_DIR: join(root, "no-such-mailbox") })).toEqual({ kind: "mailbox", what: "missing" });
+    expect(await kind(["subscribe", "joiner", "wired", ...mine], { AGENT_MAIL_DIR: join(root, "home") })).toEqual({ kind: "mailbox", what: "not_mailbox" });
+
+    // A value in the settings: agent-mail quotes it in its refusal, and the extension keeps the kind alone.
+    const SECRET = "hunter2-not-for-display";
+    const config = join(root, "tmp", "config.json");
+    writeFileSync(config, JSON.stringify({ max_bytes: SECRET }));
+    const bad = await run(["subscribe", "joiner", "wired", ...mine], { AGENT_MAIL_CONFIG: config });
+    expect(bad.stderr).toContain(SECRET);
+    expect(JSON.stringify(parseRefusal(bad.stderr, "joiner", "wired"))).toBe('{"kind":"settings"}');
+    const viaEnv = await run(["subscribe", "joiner", "wired", ...mine], { AGENT_MAIL_MAX_BYTES: SECRET });
+    expect(viaEnv.stderr).toContain(SECRET);
+    expect(parseRefusal(viaEnv.stderr, "joiner", "wired")).toEqual({ kind: "settings" });
+    writeFileSync(config, `{"dir": "${SECRET}`);
+    const broken = await run(["subscribe", "joiner", "wired", ...mine], { AGENT_MAIL_CONFIG: config });
+    expect(parseRefusal(broken.stderr, "joiner", "wired")).toEqual({ kind: "settings" });
+
+    // A reader of another session holds the name's lock: the lock's line names its process and host.
+    let exited = false;
+    const other = spawn(PROGRAM as string, ["watch", "joiner", "--forever"], { env: env(), stdio: "ignore" });
+    other.on("exit", () => (exited = true));
+    children.push(other);
+    // Give it time to take the lock, and ask nothing meanwhile: any command that tries the lock
+    // (taken does too) could hold it for the moment in which the watch starts, and refuse the watch.
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    const held = await run(["subscribe", "joiner", "wired", ...mine]);
+    expect(exited).toBe(false);
+    expect(held.code).toBe(4);
+    expect(parseRefusal(held.stderr, "joiner", "wired")).toMatchObject({ kind: "lock_held", pid: other.pid, session: null });
+    other.kill("SIGKILL");
+  }, 60_000);
 
   test("taken refuses a reserved name, as JSON", () => {
     const result = spawnSync(PROGRAM as string, ["taken", "agent-mail"], { env: env(), encoding: "utf8" });

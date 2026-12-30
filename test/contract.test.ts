@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { isMailName, parseHandoverHead, parseRingLine, parseStatus, parseTaken, versionAtLeast } from "../src/contract.ts";
+import { isMailName, parseHandoverHead, parseRefusal, parseRingLine, parseStatus, parseTaken, versionAtLeast } from "../src/contract.ts";
 
 const SUCCESS = {
   v: 1,
@@ -222,6 +222,85 @@ describe("parseTaken", () => {
     for (const bad of ["", "usage: agent-mail", answer({ by: "magic", taken: "x" }), answer({ by: "lock" }), answer({ taken: 7, by: "lock" }), answer({ name: null })]) {
       expect(parseTaken(bad).kind).toBe("invalid");
     }
+  });
+});
+
+describe("parseRefusal", () => {
+  const read = (stderr: string) => parseRefusal(stderr, "pi", "ops");
+
+  test("agent-mail's own refusals of a subscribe or an unsubscribe, each by its kind", () => {
+    const cases: Array<[string, ReturnType<typeof parseRefusal>]> = [
+      ["agent-mail: there is no channel +ops; agent-mail channel create makes one\n", { kind: "no_channel" }],
+      ["agent-mail: +ops is not a channel: it is not our directory holding .agent-mail-channel\n", { kind: "not_channel" }],
+      ["agent-mail: the channel name 'ops' is reserved\n", { kind: "reserved_channel" }],
+      ["agent-mail: invalid channel name 'Ops' (names are lower case: use 'ops')\n", { kind: "invalid_channel" }],
+      ["agent-mail: +ops is pinned in the settings, so it cannot be unsubscribed\n", { kind: "pinned" }],
+      ["agent-mail: pi already has 20 subscriptions; at most 20\n", { kind: "too_many", have: 20, most: 20 }],
+      ["agent-mail: another reader of pi holds its lock (812@hera session 4242); if that is your MCP server, use its tools\n", { kind: "lock_held", pid: 812, host: "hera", session: 4242 }],
+      ["agent-mail: another reader of pi holds its lock (812@hera); if that is your MCP server, use its tools\n", { kind: "lock_held", pid: 812, host: "hera", session: null }],
+      ["agent-mail: another reader of pi holds its lock (unknown (Permission denied)); if that is your MCP server\n", { kind: "lock_held", pid: null, host: null, session: null }],
+      ["agent-mail: another agent-mail process of this session is reading pi's mail; try again shortly\n", { kind: "busy" }],
+      ["agent-mail: cannot take pi's turn lock: Permission denied\n", { kind: "turn_lock" }],
+      ["agent-mail: --session 4242 is not the process that started this command\n", { kind: "not_session" }],
+      ["usage: agent-mail [-h] [--dir DIR] COMMAND ...\nagent-mail: error: unrecognized arguments: --session 4242\n", { kind: "unknown_option", option: "--session" }],
+      ["agent-mail: mailbox /h/Mailbox does not exist\n", { kind: "mailbox", what: "missing" }],
+      ["agent-mail: mailbox /h/Mailbox cannot be read (Permission denied); agent-mail lists and opens the files in it\n", { kind: "mailbox", what: "unreadable" }],
+      ["agent-mail: mailbox /h/Mailbox cannot be written; agent-mail writes each send, claim and archived copy there\n", { kind: "mailbox", what: "unwritable" }],
+      ["agent-mail: /h/x is not an agent-mail mailbox (it has no .agent-mail-mailbox-v2); check --dir and $AGENT_MAIL_DIR\n", { kind: "mailbox", what: "not_mailbox" }],
+      ["agent-mail: /h/x is not an agent-mail 2 mailbox: it has only the v1 marker; run agent-mail init there\n", { kind: "mailbox", what: "not_mailbox" }],
+      ["agent-mail: /h/Mailbox/.agent-mail is a symlink; agent-mail uses only real directories inside the mailbox, so it refuses this mailbox until that is fixed\n", { kind: "mailbox", what: "unsafe" }],
+      ["agent-mail: max_bytes in /h/config.json is 'x'; it must be a whole number from 1000 to 24000\n", { kind: "settings" }],
+      ["agent-mail: sessions.pi.poll in /h/config.json is 'x'; it must be a number from 0.2 to 60\n", { kind: "settings" }],
+      ["agent-mail: AGENT_MAIL_POLL is 'x'; it must be a number from 0.2 to 60\n", { kind: "settings" }],
+      ["agent-mail: --poll is 'x'; it must be a number from 0.2 to 60\n", { kind: "settings" }],
+      ["agent-mail: cannot read /h/config.json: Expecting value: line 1 column 1 (char 0)\n", { kind: "settings" }],
+      ["agent-mail: /h/config.json: unknown key 'x' in the top level\n", { kind: "settings" }],
+      ["agent-mail: /h/config.json: hosts is not a JSON object\n", { kind: "settings" }],
+      ["agent-mail: cannot use the runtime directory /tmp/agent-mail-501: Permission denied\n", { kind: "runtime_dir" }],
+      ["agent-mail: the runtime directory /tmp/agent-mail-501 is a symlink, not a directory, not ours, or open to others\n", { kind: "runtime_dir" }],
+      ["agent-mail: the output failed\n", { kind: "output" }],
+      ['Traceback (most recent call last):\n  File "/nix/store/x/bin/agent-mail", line 9, in <module>\nKeyError: \'subs\'\n', { kind: "crash", error: "KeyError" }],
+      ["", { kind: "silent" }],
+      [" \n\n", { kind: "silent" }],
+    ];
+    for (const [stderr, refusal] of cases) expect(read(stderr)).toEqual(refusal);
+  });
+
+  test("the last line under agent-mail's own name decides, whatever stands around it", () => {
+    expect(read("agent-mail: warning: something else\nagent-mail: there is no channel +ops; agent-mail channel create makes one\nnot its own line\n")).toEqual({ kind: "no_channel" });
+  });
+
+  test("a line about another name or channel, and any text it does not know, is unrecognized: nothing of it is kept", () => {
+    for (const stderr of [
+      "agent-mail: there is no channel +other; agent-mail channel create makes one\n",
+      "agent-mail: +other is pinned in the settings, so it cannot be unsubscribed\n",
+      "agent-mail: another reader of other holds its lock (812@hera)\n",
+      "agent-mail: other already has 20 subscriptions; at most 20\n",
+      "agent-mail: a refusal that agent-mail may learn to write one day\n",
+      "words that are not agent-mail's\n",
+      "KeyError: 'not a traceback, so its first word is not trusted either'\n",
+    ]) {
+      expect(read(stderr)).toEqual({ kind: "unrecognized" });
+    }
+    // A name is matched as it is written, never as a pattern.
+    expect(parseRefusal("agent-mail: there is no channel +aXb; agent-mail channel create makes one\n", "pi", "a.b")).toEqual({ kind: "unrecognized" });
+    expect(parseRefusal("agent-mail: there is no channel +a.b; agent-mail channel create makes one\n", "pi", "a.b")).toEqual({ kind: "no_channel" });
+  });
+
+  test("what a refusal keeps is its kind, whole numbers, a host name and an option's name, and nothing else", () => {
+    const kept = JSON.stringify([
+      read("agent-mail: another reader of pi holds its lock (812@hera session 4242); \u001b[31msecret-text\n"),
+      read("agent-mail: pi already has 20 subscriptions; at most 20\n"),
+      read("agent-mail: error: unrecognized arguments: --session secret-text\n"),
+      read("Traceback (most recent call last):\nValueError: secret-text\n"),
+      read("agent-mail: max_bytes in /h/secret-text is 'secret-text'; it must be a whole number\n"),
+    ]);
+    expect(kept).not.toContain("secret-text");
+    expect(kept).toBe(
+      '[{"kind":"lock_held","pid":812,"host":"hera","session":4242},{"kind":"too_many","have":20,"most":20},{"kind":"unknown_option","option":"--session"},{"kind":"crash","error":"ValueError"},{"kind":"settings"}]',
+    );
+    // A holder that is not a plain "pid@host" keeps nothing of itself.
+    expect(read("agent-mail: another reader of pi holds its lock (812@hera/../secret-text)\n")).toEqual({ kind: "lock_held", pid: null, host: null, session: null });
   });
 });
 
