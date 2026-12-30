@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { handoverAgentMail, runAgentMail, sessionEnvironment, startDoorbell } from "../src/process.ts";
+import { handoverAgentMail, RUN_MAX_STDERR, runAgentMail, sessionEnvironment, startDoorbell } from "../src/process.ts";
 import { literal, nothingMatches, privateCopy } from "./processes.ts";
 
 describe("sessionEnvironment", () => {
@@ -49,6 +49,7 @@ describe("runAgentMail", () => {
       code: 0,
       signal: null,
       stdout: '{"v":1}\n',
+      stderr: "",
       timedOut: false,
       truncated: false,
       aborted: false,
@@ -65,6 +66,21 @@ describe("runAgentMail", () => {
     const result = await runAgentMail(FAKE, ["pending"], { env: env("exit2") });
     expect(result.code).toBe(2);
     expect(result.stdout).toBe("");
+  });
+
+  test("keeps what a refusal says on standard error", async () => {
+    const result = await runAgentMail(FAKE, ["subscribe", "pi", "nope"], { env: env("refuse") });
+    expect(result.code).toBe(1);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toBe("agent-mail: there is no channel +nope; agent-mail channel create makes one\n");
+    expect((await runAgentMail(FAKE, ["pending"], { env: env("exit2") })).stderr).toBe("usage: agent-mail pending NAME\n");
+  });
+
+  test("keeps only the start of a long standard error, and still sees the exit", async () => {
+    const result = await runAgentMail(FAKE, [], { env: env("noisy") });
+    expect(result.code).toBe(1);
+    expect(result.truncated).toBe(false);
+    expect(result.stderr).toBe("e".repeat(RUN_MAX_STDERR));
   });
 
   test("times out", async () => {

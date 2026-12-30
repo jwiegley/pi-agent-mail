@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { parseRingLine, parseStatus, parseTaken, versionAtLeast } from "../src/contract.ts";
+import { saidReason } from "../src/controller.ts";
 import { handoverAgentMail, runAgentMail, startDoorbell } from "../src/process.ts";
 
 const PROGRAM = process.env.PI_AGENT_MAIL_TEST_BIN;
@@ -218,6 +219,14 @@ describe.skipIf(!NATIVE)("agent-mail 2.6 as the extension's reader, for real", (
     expect(spawnSync(PROGRAM as string, ["read", "reader"], { env: env(), encoding: "utf8" }).status).toBe(4);
     mcp.end();
   }, 60_000);
+
+  test("a subscribe to a channel that does not exist says why on standard error, which a run keeps", async () => {
+    const result = await runAgentMail(PROGRAM as string, ["subscribe", "nobody", "treasury-fleet", "--no-wake", "--no-write", ...mine], { env: env() });
+    expect(result.code).toBe(1);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toBe("agent-mail: there is no channel +treasury-fleet; agent-mail channel create makes one\n");
+    expect(saidReason(result)).toBe("there is no channel +treasury-fleet; agent-mail channel create makes one");
+  });
 
   test("taken refuses a reserved name, as JSON", () => {
     const result = spawnSync(PROGRAM as string, ["taken", "agent-mail"], { env: env(), encoding: "utf8" });

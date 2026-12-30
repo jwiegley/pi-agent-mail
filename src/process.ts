@@ -10,6 +10,8 @@ import { type HandoverHead, parseHandoverHead } from "./contract.ts";
 export const RUN_TIMEOUT_MS = 10_000;
 export const RUN_MAX_BYTES = 65_536;
 export const MAX_LINE = 2_048;
+/** How much of what agent-mail wrote to standard error a run keeps: its reason for a refusal. */
+export const RUN_MAX_STDERR = 2_048;
 const KILL_GRACE_MS = 1_000;
 
 // The environment nix-config's managed MCP stdio transport gives the
@@ -54,6 +56,12 @@ export interface RunResult {
   code: number | null;
   signal: string | null;
   stdout: string;
+  /**
+   * What agent-mail wrote to standard error, at most RUN_MAX_STDERR bytes: its own words for a
+   * refusal (a missing channel, a lock's holder, a usage error). Never mail: agent-mail prints
+   * mail only on standard output. Empty for a handover read, whose standard error is not kept.
+   */
+  stderr: string;
   timedOut: boolean;
   truncated: boolean;
   aborted: boolean;
@@ -70,9 +78,9 @@ export interface RunOptions {
 
 // Each child leads its own process group, so stopping it also stops anything
 // it started, and nothing is left holding its stdout open.
-function launch(bin: string, args: readonly string[], env: NodeJS.ProcessEnv | undefined, input = false): ChildProcess | string {
+function launch(bin: string, args: readonly string[], env: NodeJS.ProcessEnv | undefined, input = false, errors = false): ChildProcess | string {
   try {
-    return spawn(bin, [...args], { stdio: [input ? "pipe" : "ignore", "pipe", "ignore"], env: env ?? process.env, detached: true });
+    return spawn(bin, [...args], { stdio: [input ? "pipe" : "ignore", "pipe", errors ? "pipe" : "ignore"], env: env ?? process.env, detached: true });
   } catch (error) {
     return error instanceof Error ? error.message : String(error);
   }
@@ -91,22 +99,24 @@ function terminate(child: ChildProcess): void {
   setTimeout(() => signalGroup(child, "SIGKILL"), KILL_GRACE_MS).unref();
 }
 
-/** Run agent-mail once and collect its stdout; stderr is discarded. Never rejects. */
+/** Run agent-mail once and collect its stdout, and the start of its stderr. Never rejects. */
 export function runAgentMail(bin: string, args: readonly string[], opts: RunOptions = {}): Promise<RunResult> {
   const timeoutMs = opts.timeoutMs ?? RUN_TIMEOUT_MS;
   const maxBytes = opts.maxBytes ?? RUN_MAX_BYTES;
   return new Promise((resolve) => {
-    const nothing = { code: null, signal: null, stdout: "", timedOut: false, truncated: false };
+    const nothing = { code: null, signal: null, stdout: "", stderr: "", timedOut: false, truncated: false };
     if (opts.signal?.aborted) {
       resolve({ ...nothing, aborted: true, spawnError: null });
       return;
     }
-    const child = launch(bin, args, opts.env);
+    const child = launch(bin, args, opts.env, false, true);
     if (typeof child === "string") {
       resolve({ ...nothing, aborted: false, spawnError: child });
       return;
     }
     const chunks: Buffer[] = [];
+    const errors: Buffer[] = [];
+    let errorSize = 0;
     let size = 0;
     let truncated = false;
     let timedOut = false;
@@ -123,7 +133,8 @@ export function runAgentMail(bin: string, args: readonly string[], opts: RunOpti
       settled = true;
       clearTimeout(timer);
       opts.signal?.removeEventListener("abort", onAbort);
-      resolve({ code, signal, stdout: Buffer.concat(chunks).toString("utf8"), timedOut, truncated, aborted, spawnError });
+      const stderr = Buffer.concat(errors).toString("utf8");
+      resolve({ code, signal, stdout: Buffer.concat(chunks).toString("utf8"), stderr, timedOut, truncated, aborted, spawnError });
     };
     opts.signal?.addEventListener("abort", onAbort, { once: true });
     const timer = setTimeout(() => {
@@ -143,6 +154,13 @@ export function runAgentMail(bin: string, args: readonly string[], opts: RunOpti
       }
       chunks.push(chunk);
       size += chunk.length;
+    });
+    // Read to the end, so that a talkative child never blocks on a full pipe; keep only the start.
+    child.stderr?.on("data", (chunk: Buffer) => {
+      if (errorSize >= RUN_MAX_STDERR) return;
+      const kept = chunk.subarray(0, RUN_MAX_STDERR - errorSize);
+      errors.push(kept);
+      errorSize += kept.length;
     });
     child.on("error", (error) => {
       spawnError = error.message;
@@ -265,6 +283,7 @@ export function handoverAgentMail(bin: string, args: readonly string[], opts: Ha
       code: null,
       signal: null,
       stdout: "",
+      stderr: "",
       timedOut: false,
       truncated: false,
       aborted: false,

@@ -106,6 +106,7 @@ export const MAILBOX_USAGE = "usage: /mailbox [NAME] [+topic | ++topic | !+topic
 const SPEC_RE = /^(!?)(\+\+?)([a-z0-9](?:[a-z0-9.]|-(?!-))*)$/;
 /** agent-mail's exit status when another process holds the name's reader lock. */
 const NOT_READER = 4;
+const USAGE_EXIT = 2;
 /** agent-mail's largest --max-bytes. */
 const READ_MAX_BYTES = 24_000;
 const NO_NAME = "no mailbox name for this session";
@@ -169,13 +170,68 @@ const LOG_HINT = "see ~/.local/state/agent-mail/log";
 const REFRESHING: ReadonlySet<AgentMailOp> = new Set(["receive", "reread", "subscribe", "unsubscribe", "send"]);
 const MAX_TRACKED_CALLS = 64;
 
+const REASON_MAX = 300;
+
+/**
+ * agent-mail's own reason for a failed run, cleaned for display: the last line it wrote to
+ * standard error under its own name ("agent-mail: ...", which is how it words every refusal and
+ * every usage error), without that prefix. Of anything else only the kind is kept: a Python
+ * traceback gives the exception's name and never its text, which could quote what was being
+ * handled. Null when it wrote nothing of either sort.
+ */
+export function saidReason(result: RunResult): string | null {
+  const lines = result.stderr
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line !== "");
+  const own = lines.filter((line) => line.startsWith("agent-mail: ")).pop();
+  if (own !== undefined) {
+    const reason = cleanText(own.replace(/^agent-mail: (error: )?/, ""), REASON_MAX);
+    return reason === "" ? null : reason;
+  }
+  const crash = /^([A-Za-z_][\w.]{0,80}):/.exec(lines.pop() ?? "");
+  return crash ? `an internal error of agent-mail (${crash[1]})` : null;
+}
+
 function describeFailure(result: RunResult, parsed: StatusResult | null): string {
   if (result.spawnError) return `agent-mail could not run (${cleanText(result.spawnError, 80)})`;
   if (result.timedOut) return "agent-mail did not answer within 10 s";
   if (result.truncated) return "agent-mail's answer was too long";
   if (parsed?.kind === "error") return `${parsed.error.replace(/_/g, " ")}: ${parsed.problem}`;
   if (parsed?.kind === "invalid") return `agent-mail's answer was not understood (${parsed.reason})`;
-  return `agent-mail exited ${result.code ?? result.signal ?? "oddly"}`;
+  const exit = `agent-mail exited ${result.code ?? result.signal ?? "oddly"}`;
+  const reason = saidReason(result);
+  return reason === null ? exit : `${exit}: ${reason}`;
+}
+
+/** Why a /mailbox step failed. A run that exited without a word says so, so that no reason is not read as a lost one. */
+function describeStep(result: RunResult): string {
+  const why = describeFailure(result, null);
+  const silent = !result.spawnError && !result.timedOut && !result.truncated && saidReason(result) === null;
+  return silent ? `${why} and gave no reason` : why;
+}
+
+const AGAIN = "then run the same /mailbox line again: what is already done stays as it is";
+
+/** What John can do about a /mailbox step that failed: one line, chosen by how the run failed. */
+function nextStep(op: "subscribe" | "unsubscribe", name: string, channel: string, result: RunResult): string {
+  if (result.spawnError) return `next: /reload this Pi session, since a switch may have replaced the agent-mail program it runs; ${AGAIN}.`;
+  if (result.timedOut || result.truncated) {
+    return "next: run the same /mailbox line again: what is already done stays as it is. If it fails the same way, run `agent-mail channels` in a shell to see whether the mailbox answers.";
+  }
+  if (result.code === NOT_READER) {
+    return `next: another process holds ${name}'s reader lock. Stop any second reader of ${name} on this host (an agent-mail read or watch in a shell, another session with this name), ${AGAIN}.`;
+  }
+  if (result.code === USAGE_EXIT) {
+    return `next: this agent-mail did not accept the command, so it and this extension are of different versions; /reload this Pi session (/mail names the agent-mail version), ${AGAIN}.`;
+  }
+  if (op === "subscribe") {
+    return (
+      `next: in a shell, \`agent-mail channels\` lists the channels that exist. If +${channel} is not among them, check its spelling, ` +
+      `or make it with \`agent-mail channel create ${channel} --purpose "TEXT"\`; ${AGAIN}.`
+    );
+  }
+  return `next: put right what agent-mail names above, ${AGAIN}.`;
 }
 
 export class Controller {
@@ -986,7 +1042,8 @@ export class Controller {
    * subscription it does not name is dropped, except the default channel and pinned ones; the
    * default channel is subscribed quietly; then each spec is subscribed with both flags given.
    * NAME, when given, must be the bound name: nothing is changed otherwise. A refusal stops the
-   * wiring at that step and says which. Never rejects.
+   * wiring at that step and says which step, agent-mail's own reason, what was done before it,
+   * what was not done, and what to do next. Never rejects.
    */
   async mailbox(args: string): Promise<string> {
     try {
@@ -1022,16 +1079,16 @@ export class Controller {
       const before = (): string[] => [...note, ...(done.length > 0 ? [`done before it: ${done.join(", ")}`] : [])];
       // With agent-mail 2.6 this Pi's own runs pass the reader lock that its doorbell or MCP server holds.
       const mine = this.native ? ["--session", String(this.deps.pid)] : [];
-      const failed = (what: string, result: RunResult): string =>
-        [`agent-mail: ${what} failed (${describeFailure(result, null)}); the wiring stopped there.`, ...before(), this.details()].join("\n");
       const named = new Set(line.specs.map((spec) => spec.channel));
       const all = named.has(status.defaultChannel) ? line.specs : [{ channel: status.defaultChannel, wake: false, write: false }, ...line.specs];
-      type Step = { label: string; args: string[]; call: string };
+      type Step = { op: "subscribe" | "unsubscribe"; channel: string; label: string; args: string[]; call: string };
       const steps: Step[] = [
         ...status.channels
           .filter((channel) => !keep.has(channel.name) && !channel.pinned)
-          .map((channel) => ({ label: `dropped +${channel.name}`, args: ["unsubscribe", name, channel.name, ...mine], call: `unsubscribe {"channel": "${channel.name}"}` })),
+          .map((channel) => ({ op: "unsubscribe" as const, channel: channel.name, label: `dropped +${channel.name}`, args: ["unsubscribe", name, channel.name, ...mine], call: `unsubscribe {"channel": "${channel.name}"}` })),
         ...all.map((spec) => ({
+          op: "subscribe" as const,
+          channel: spec.channel,
           label: `${spec.write ? "!" : ""}${spec.wake ? "++" : "+"}${spec.channel}`,
           args: ["subscribe", name, spec.channel, spec.wake ? "--wake" : "--no-wake", spec.write ? "--write" : "--no-write", ...mine],
           call: `subscribe {"channel": "${spec.channel}", "wake": ${spec.wake}, "write": ${spec.write}}`,
@@ -1044,7 +1101,19 @@ export class Controller {
         // as it lives, which in Pi is some minutes after the agent's last mail tool call. Then
         // only that server can change the subscriptions: the rest goes to the agent, as tool calls.
         if (result.code === NOT_READER && !this.native) return this.handOver(name, steps.slice(index).map((left) => left.call), before());
-        if (result.code !== 0) return failed(step.args[0] === "unsubscribe" ? `unsubscribe +${step.args[2]}` : `subscribe +${step.args[2]}`, result);
+        if (result.code !== 0) {
+          // The details below must show the subscriptions as the steps before this one left them.
+          await this.refresh();
+          if (this.stopped) return "agent-mail: stopped";
+          return [
+            `agent-mail: ${step.op} +${step.channel} failed; the wiring stopped there.`,
+            `why: ${describeStep(result)}`,
+            ...before(),
+            `not done: ${steps.slice(index).map((left) => left.label.replace(/^dropped /, "drop ")).join(", ")}`,
+            nextStep(step.op, name, step.channel, result),
+            this.details(),
+          ].join("\n");
+        }
         done.push(step.label);
       }
       await this.refresh();

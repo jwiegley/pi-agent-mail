@@ -34,8 +34,14 @@ A session without a mailbox name shows nothing.
 wires its topics without a turn of the agent: `+a` is a quiet subscription, `++a` one that wakes,
 and a leading `!` makes the channel a write target. The line is the whole configuration: every
 subscription it does not name is dropped, except the default channel, which stays subscribed
-quietly, and pinned channels. A refusal stops the wiring at that step and says what was done
-before it. Mail that already waits is delivered when the wiring is done. `/mailbox` alone shows
+quietly, and pinned channels. A refusal stops the wiring at that step, and the notice says which
+step it was (`subscribe +a failed`), why (agent-mail's own last line on standard error, such as
+`there is no channel +a`), what was done before it, what was not done, and what to do next; the
+details under it are read after the failure, so they show the subscriptions as they now are.
+Running the same line again is always safe: what is already wired stays as it is. The commonest
+refusal is a channel that does not exist: a channel is made once, by hand, with
+`agent-mail channel create NAME --purpose "TEXT"`, and `agent-mail channels` lists those that
+exist. Mail that already waits is delivered when the wiring is done. `/mailbox` alone shows
 what `/mail` shows. It needs agent-mail 2.3.0 or later.
 
 NAME, when the session's agent-deck title gives a mailbox name, must be that name; nothing is

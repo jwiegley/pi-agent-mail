@@ -10,6 +10,15 @@ exit2)
     echo "usage: agent-mail pending NAME" >&2
     exit 2
     ;;
+refuse)
+    echo "agent-mail: there is no channel +nope; agent-mail channel create makes one" >&2
+    exit 1
+    ;;
+noisy)
+    # Far more on standard error than a run keeps, then a refusal.
+    awk 'BEGIN { for (i = 0; i < 200000; i++) printf "e" }' >&2
+    exit 1
+    ;;
 sleep) sleep 30 ;;
 flood)
     awk 'BEGIN { for (i = 0; i < 200000; i++) printf "x" }'

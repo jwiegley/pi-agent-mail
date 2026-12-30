@@ -9,7 +9,9 @@ nobody and is delivered with the next turn; direct mail that the extension
 reads and delivers itself, with no receive call; a receive the model tries
 anyway, blocked; the other mail tools through the real pi-mcp-adapter beside
 the extension's lock; the bash guard; /mail; a session replacement; /mailbox
-NAME in a session whose title is reserved; and that no doorbell outlives Pi.
+NAME in a session whose title is reserved; a /mailbox line that names a
+channel that does not exist, refused with agent-mail's own reason and wired
+once the channel is made; and that no doorbell outlives Pi.
 With an older agent-mail it checks the wake notice and the model's receive.
 
 Environment:
@@ -544,6 +546,47 @@ def legacy_run(program):
         ok(not doorbells_for(pid), "a legacy doorbell outlived Pi")
 
 
+def joining_run(program):
+    """/mailbox names a channel that does not exist: the notice gives agent-mail's own reason, what
+    was wired, what was not and what to type; once the channel exists the same line wires it."""
+    with TemporaryDirectory() as root:
+        mailbox = Mailbox(Path(root), program)
+        mailbox.run("channel", "create", "fleet", "--purpose", "the default channel, which every join subscribes to")
+        pi = Pi(mailbox, program, set_bin=not USE_ENTRY_BIN)
+        pi.wait(status(f"✉ {NAME} · +notes · ++ops"), "the light before the join")
+        line = f"/mailbox {NAME} ++ops +treasury-fleet"
+        pi.prompt("join-1", line)
+        said = pi.wait(notice("subscribe +treasury-fleet failed"), "the refused join")["message"]
+        lines = said.split("\n")
+        ok(lines[0] == "agent-mail: subscribe +treasury-fleet failed; the wiring stopped there.", f"the step is not named: {lines[0]}")
+        ok(
+            lines[1] == "why: agent-mail exited 1: there is no channel +treasury-fleet; agent-mail channel create makes one",
+            f"agent-mail's reason is not shown: {lines[1]}",
+        )
+        ok(lines[2] == "done before it: dropped +notes, +fleet, ++ops", f"what was done is wrong: {lines[2]}")
+        ok(lines[3] == "not done: +treasury-fleet", f"what was not done is wrong: {lines[3]}")
+        ok(
+            lines[4].startswith("next: in a shell, `agent-mail channels` lists the channels that exist.")
+            and 'agent-mail channel create treasury-fleet --purpose "TEXT"' in lines[4],
+            f"the next step is not given: {lines[4]}",
+        )
+        # The mailbox itself agrees with the notice, and so do the details under it.
+        subscribed = {c["name"]: c["wake"] for c in json.loads(mailbox.run("pending", NAME, "--format", "json"))["channels"]}
+        ok(subscribed == {"fleet": False, "ops": True}, f"the subscriptions after the refusal: {subscribed}")
+        details = "\n".join(lines[5:])
+        ok("+ops:" in details and "+fleet:" in details, f"the details lack what was wired: {details}")
+        ok("+notes" not in details and "+treasury-fleet" not in details, f"the details show what is not subscribed: {details}")
+        # The fix the notice names, then the same line again.
+        mailbox.run("channel", "create", "treasury-fleet", "--purpose", "end-to-end channel made after the refusal")
+        pi.prompt("join-2", line)
+        joined = pi.wait(notice(f"{NAME} joined:"), "the join after the channel was made")["message"]
+        ok(f"agent-mail: {NAME} joined: +fleet, ++ops, +treasury-fleet" in joined, f"the join line's answer: {joined}")
+        subscribed = {c["name"]: c["wake"] for c in json.loads(mailbox.run("pending", NAME, "--format", "json"))["channels"]}
+        ok(subscribed == {"fleet": False, "ops": True, "treasury-fleet": False}, f"the subscriptions after the join: {subscribed}")
+        pi.wait(status(f"✉ {NAME} · ++ops · +treasury-fleet"), "the light after the join")
+        ok(pi.close() == 0, "Pi did not exit cleanly")
+
+
 def main():
     program = os.environ.get("PI_AGENT_MAIL_TEST_BIN")
     if not program:
@@ -554,13 +597,14 @@ def main():
     if reader:
         native_run(program, adapter)
         naming_run(program, adapter)
+        joining_run(program)
     else:
         full_run(program, adapter)
     replacement_run(program)
     legacy = os.environ.get("PI_AGENT_MAIL_LEGACY_BIN")
     if legacy:
         legacy_run(legacy)
-    runs = ("native, naming" if reader else "full") + (" with the adapter" if adapter else " without the adapter") + ", replacement" + (", legacy" if legacy else "")
+    runs = ("native, naming, joining" if reader else "full") + (" with the adapter" if adapter else " without the adapter") + ", replacement" + (", legacy" if legacy else "")
     print(f"e2e: {CHECKS} assertions passed; {EVENTS} events, none an extension error ({runs})")
 
 
