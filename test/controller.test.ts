@@ -1857,6 +1857,23 @@ describe("/mailbox: the join line, wired by the extension", () => {
     ]);
   });
 
+  test("before agent-mail 2.5 nothing is asked and nothing is created: asking whether a channel exists would publish it as a subscription there", async () => {
+    for (const version of ["2.3.0", "2.4.1"]) {
+      const w = world({ version });
+      const h = harness(w.script);
+      await h.controller.start("tui");
+      const j = john();
+      const lines = (await h.controller.mailbox("pi ++new", j.ask)).split("\n");
+      expect(j.dialogs).toEqual([]);
+      expect(creations(h)).toEqual([]);
+      // No run pins the channel, so no member record names it.
+      expect(h.runs.some((args) => args.includes("--channel"))).toBe(false);
+      expect(lines.slice(0, 2)).toEqual(["agent-mail: subscribe +new failed; the wiring stopped there.", "why: agent-mail exited 1: there is no channel +new"]);
+      expect(lines[4]).toContain('make it with `agent-mail channel create new --purpose "TEXT"`');
+      expect(w.exists.has("new")).toBe(false);
+    }
+  });
+
   test("each missing channel on a line gets its own confirmation and its own purpose, and existing ones none", async () => {
     const w = world({ extra: ["there"] });
     const h = harness(w.script);

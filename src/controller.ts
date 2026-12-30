@@ -1219,7 +1219,8 @@ export class Controller {
    *
    * ASK is the dialogs of the session John typed the command in, or null where there are none.
    * With it, a channel the line needs that does not exist is created first, but only after John
-   * confirmed it and gave its purpose, each in a dialog of its own (see createMissing). Only
+   * confirmed it and gave its purpose, each in a dialog of its own (see createMissing), and only
+   * with agent-mail 2.5 or later, where asking whether a channel exists writes nothing. Only
    * this command creates a channel, and only so: no mail and no turn of the agent reaches it.
    */
   async mailbox(args: string, ask: Asker | null = null): Promise<string> {
@@ -1287,7 +1288,10 @@ export class Controller {
       // The subscriptions as they are when the steps are made: read again after a creation,
       // whose dialogs can stay open for as long as John likes.
       let latest = status;
-      if (ask !== null) {
+      // Asking whether a channel exists must write nothing. Before agent-mail 2.5 a `pending` that
+      // pins a channel publishes it in the session's member record as a subscription, so with an
+      // older agent-mail nothing is asked and nothing is created: the line is wired as it always was.
+      if (ask !== null && versionAtLeast(status.agentMail, 2, 5)) {
         const made = await this.createMissing(name, status, all.map((spec) => spec.channel), ask, note, plan(status).map(pendingLabel).join(", "));
         if (this.stopped) return "agent-mail: stopped";
         // A notice: something was not created, so no subscription was changed.
@@ -1407,8 +1411,10 @@ export class Controller {
 
   /**
    * Whether the mailbox has the channel CHANNEL, as NAME's session reads it: asked with a
-   * `pending` that pins the channel for that one run, which writes nothing. "unknown" when
-   * agent-mail does not say (a reserved name, a mailbox that does not answer).
+   * `pending` that pins the channel for that one run, which writes nothing with agent-mail 2.5
+   * or later (the caller asks only then: an older one would publish the pin in the session's
+   * member record). "unknown" when agent-mail does not say (a reserved name, a mailbox that does
+   * not answer).
    */
   private async channelState(name: string, channel: string): Promise<"there" | "missing" | "unknown"> {
     const result = await this.deps.run(["pending", name, "--format", "json", "--channel", channel]);

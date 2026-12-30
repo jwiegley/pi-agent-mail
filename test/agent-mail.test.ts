@@ -5,7 +5,7 @@
 
 import { afterAll, describe, expect, test } from "bun:test";
 import { type ChildProcess, execFileSync, spawn, spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -483,6 +483,19 @@ describe.skipIf(!NATIVE)("agent-mail 2.6 as the extension's reader, for real", (
     const after = parseStatus(am(["pending", "maker", "--format", "json"]));
     expect(after.kind === "ok" && after.status.channels.some((c) => c.name === "fresh")).toBe(false);
     expect(readdirSync(join(root, "mailbox")).includes("+fresh")).toBe(false);
+    // Nor does the session's published member record name the channel that was only asked about.
+    const record = join(root, "mailbox", ".agent-mail", "members", "maker.json");
+    expect(existsSync(record) ? readFileSync(record, "utf8") : "").not.toContain("fresh");
+  });
+
+  test("asking whether a channel exists changes no file of the mailbox, the state or the runtime directory", async () => {
+    const tree = () =>
+      execFileSync("sh", ["-c", 'find "$0" -type f ! -name "*.reader" ! -name "*.turn" ! -name log -exec shasum {} + | sort', root], { encoding: "utf8" });
+    const before = tree();
+    const asked = await runAgentMail(PROGRAM as string, ["pending", "maker", "--format", "json", "--channel", "never-made"], { env: env() });
+    expect(asked.code).toBe(0);
+    expect(tree()).toBe(before);
+    expect(before).not.toContain("never-made");
   });
 
   test("taken refuses a reserved name, as JSON", () => {

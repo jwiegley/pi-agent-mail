@@ -69,7 +69,10 @@ is already wired stays as it is. Mail that already waits is delivered when the w
 what `/mail` shows. It needs agent-mail 2.3.0 or later.
 
 A topic whose channel does not exist is created by `/mailbox`, but only after John said so in the
-session he typed the line in. For each missing channel Pi opens two dialogs: a confirmation that
+session he typed the line in, and only with agent-mail 2.5.0 or later: the command asks agent-mail
+whether a channel exists with a `pending` that pins it for one run, which writes nothing there,
+while an older agent-mail would publish the pin as a subscription in the session's member record.
+With an older one nothing is asked and nothing is created, as before. For each missing channel Pi opens two dialogs: a confirmation that
 names the channel (`Create the channel +a?`), and then a line for its purpose, which every session
 sees in `agent-mail channels` (one line, at most 200 characters). All the dialogs come before
 anything is created. Declining, dismissing a dialog, or giving an empty or too long purpose cancels
