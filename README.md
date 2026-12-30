@@ -51,7 +51,12 @@ descends from this Pi process, or it does not. When that cannot be told, the not
 file that cannot be opened is reported as a fault of the file, not as another reader. What was
 done is listed as the mailbox has it: a channel pinned in agent-mail's settings keeps its wakes
 whatever the line asks, and the notice shows it so. Of an exception, and of a program that could
-not be started, only the class and the errno code are shown, never the message, which names paths. Running the same line again is always safe: what
+not be started, only the class and the errno code are shown, never the message, which names paths. A
+step whose run throws is reported like any failed step, with the step, what was wired and what to
+do. Before agent-mail 2.6, every step that is left goes to the agent, the ones the mailbox already
+shows among them: a subscribe is what records a subscription, whatever a pin shows meanwhile. For
+`/mailbox NAME`, a reader lock file that cannot be opened is not a name in use: the notice names
+the runtime directory and asks for no other name. Running the same line again is always safe: what
 is already wired stays as it is. The commonest
 refusal is a channel that does not exist: a channel is made once, by hand, with
 `agent-mail channel create NAME --purpose "TEXT"`, and `agent-mail channels` lists those that

@@ -125,7 +125,7 @@ const PROBLEM_KINDS: Record<string, string> = {
   not_mailbox: "the directory agent-mail was given is not a mailbox",
   unsafe_mailbox: `agent-mail refuses the mailbox, since a directory inside it is a symlink or not a directory (${DOCTOR_SAYS})`,
   unsafe_runtime_dir: "agent-mail cannot use its runtime directory",
-  not_reader: "another process holds the name's reader lock, or its turn",
+  not_reader: "another process holds the name's reader lock or its turn, or a lock file cannot be opened",
   output_failed: "agent-mail could not print its answer",
   internal_error: "an internal error of agent-mail",
 };
@@ -343,6 +343,11 @@ export type TakenResult =
   | { kind: "free"; name: string }
   /** BY: a reader lock or a doorbell of another session on this host, or a member record of another host. */
   | { kind: "taken"; name: string; by: "lock" | "doorbell" | "host"; why: string }
+  /**
+   * agent-mail could not open NAME's reader lock file. It words that as a lock held by
+   * "unknown (REASON)", but nothing then says that any session reads the name.
+   */
+  | { kind: "lock_file"; name: string }
   | { kind: "error"; error: string; problem: string }
   | { kind: "invalid"; reason: string };
 
@@ -360,6 +365,8 @@ export function parseTaken(text: string): TakenResult {
     if (typeof value.taken !== "string") refuse("taken is neither null nor text");
     if (value.by !== "lock" && value.by !== "doorbell" && value.by !== "host") refuse("by is not lock, doorbell or host");
     const by = value.by as "lock" | "doorbell" | "host";
+    const said = cleanText(value.taken as string, MAX_PROBLEM);
+    if (by === "lock" && new RegExp(`^another session reads ${literal(name)}'s mail on this host: its reader lock is held by unknown \\(`).test(said)) return { kind: "lock_file", name };
     return { kind: "taken", name, by, why: safeTaken(by, name, value.taken as string) };
   } catch (error) {
     if (error instanceof Refused) return { kind: "invalid", reason: error.message };
@@ -399,7 +406,9 @@ export type Refusal =
   | { kind: "silent" }
   | { kind: "unrecognized" };
 
-const literal = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+function literal(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
 
 /**
  * Read what a failed `agent-mail subscribe NAME CHANNEL` or `unsubscribe NAME CHANNEL` wrote to

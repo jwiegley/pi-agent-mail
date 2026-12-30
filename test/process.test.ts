@@ -279,7 +279,7 @@ describe("handoverAgentMail", () => {
   test("a refusal, a first line that is not the contract's, and a status without output are failures", async () => {
     const refusal = JSON.stringify({ v: 1, agent_mail: "2.6.0", name: "pi", error: "not_reader", problem: "another reader holds it" });
     const refused = await handoverAgentMail(FAKE, ["read"], { env: env("json", { FAKE_JSON: refusal }) });
-    expect(refused).toMatchObject({ kind: "failed", reason: "not reader: another process holds the name's reader lock, or its turn" });
+    expect(refused).toMatchObject({ kind: "failed", reason: "not reader: another process holds the name's reader lock or its turn, or a lock file cannot be opened" });
     const odd = await handoverAgentMail(FAKE, ["read"], { env: env("json", { FAKE_JSON: "agent-mail: no mail for pi" }) });
     expect(odd).toMatchObject({ kind: "failed", reason: "agent-mail's answer was not understood (the status is not JSON)" });
     const usage = await handoverAgentMail(FAKE, ["read"], { env: env("exit2") });

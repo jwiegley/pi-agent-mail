@@ -1433,7 +1433,38 @@ describe("/mailbox: the join line, wired by the extension", () => {
     expect(text).toContain("done before it: +old is still subscribed, ++fleet (asked as +fleet; the mailbox has it so), +a is not subscribed\nnot done: +nope\n");
   });
 
-  test("an exception's text never reaches a notice: only its class does", async () => {
+  test("a step that throws is reported like any failed step: the operation, the channel, what was wired, and what to do", async () => {
+    // The run of one step throws, with a path in its message, after two earlier steps were accepted.
+    const subs = new Map<string, Sub>(CHANNELS.map((channel) => [channel.name, channel]));
+    const h = harness(
+      fullScript((args) => {
+        if (args[0] === "subscribe" || args[0] === "unsubscribe") {
+          if (args[2] === "a") throw Object.assign(new Error("spawn /h/secret-text/bin/agent-mail ENOENT"), { code: "ENOENT" });
+          wire(subs, args);
+          return ok("done\n");
+        }
+        if (args.includes("json")) return json(status({ channels: listed(subs) }));
+        return undefined;
+      }),
+    );
+    await h.controller.start("tui");
+    const lines = (await h.controller.mailbox("pi ++a +b")).split("\n");
+    expect(lines.slice(0, 5)).toEqual([
+      "agent-mail: subscribe +a failed; the wiring stopped there.",
+      "why: this extension could not run agent-mail for the step: an internal error of its own (Error, ENOENT)",
+      "done before it: dropped +old, +fleet",
+      "not done: ++a, +b",
+      `next: ${AGAIN}. If it fails the same way, /reload this Pi session.`,
+    ]);
+    // The details under it are the mailbox as read after the failure.
+    const details = lines.slice(5).join("\n");
+    expect(details).toContain("+fleet: 0 waiting (quiet)");
+    expect(details).not.toContain("+old");
+    expect(lines.join("\n")).not.toContain("secret-text");
+    expect(wiring(h).some((line) => line.startsWith("subscribe pi b"))).toBe(false);
+  });
+
+  test("when every run throws, the notice still names the step and claims nothing it could not read", async () => {
     let broken = false;
     const h = harness((args) => {
       if (broken) throw Object.assign(new Error("spawn /h/secret-text/bin/agent-mail ENOENT"), { code: "ENOENT" });
@@ -1442,9 +1473,51 @@ describe("/mailbox: the join line, wired by the extension", () => {
     await h.controller.start("tui");
     broken = true;
     const texts = [await h.controller.mailbox("pi +a"), await h.controller.command("check"), await h.controller.command("")];
-    expect(texts[0]).toBe("agent-mail: /mailbox failed: Error, ENOENT");
+    expect(texts[0].split("\n")).toEqual([
+      "agent-mail: subscribe +fleet failed; the wiring stopped there.",
+      "why: this extension could not run agent-mail for the step: an internal error of its own (Error, ENOENT)",
+      "not checked: agent-mail did not answer afterwards, so whether +fleet, +a took effect is not known; /mail shows the subscriptions once it answers.",
+      `next: ${AGAIN}. If it fails the same way, /reload this Pi session.`,
+    ]);
     for (const text of texts) expect(text).not.toContain("secret-text");
     expect(texts[2]).toContain("the last refresh failed: internal error: Error, ENOENT");
+  });
+
+  test("a failure that nothing foresaw, while a step is handled, still names that step and what was accepted", async () => {
+    // Before agent-mail 2.6 a held lock leads to the hand-over, which asks Pi for its tools: here that throws.
+    const h = harness(keeping(refuse("a", HELD(812))));
+    await h.controller.start("tui");
+    h.setTools(new Proxy([], { get: () => { throw new TypeError("secret-text"); } }) as unknown as string[]);
+    const pending = h.controller.mailbox("pi +a +b");
+    for (let i = 0; i < 8; i++) await h.advance(500);
+    expect((await pending).split("\n")).toEqual([
+      "agent-mail: subscribe +a failed; the wiring stopped there.",
+      "why: an internal error of this extension while it handled that step (TypeError)",
+      "accepted before it, and not read back: dropped +old, +fleet",
+      `next: /mail shows the subscriptions as the mailbox has them. Then ${AGAIN}. If it fails the same way, /reload this Pi session.`,
+    ]);
+  });
+
+  test("before agent-mail 2.6, every step that is left goes to the agent, the ones a pin already shows among them", async () => {
+    // +kept is pinned quiet in the settings and has no runtime subscription. The line names it, so the
+    // subscribe that records one must still be made: were the pin removed later, the subscription must stay.
+    const h = harness(keeping((args) => (args[0] === "subscribe" ? { result: HELD(812) } : undefined)));
+    h.setOwn(() => true);
+    await h.controller.start("tui");
+    const pending = h.controller.mailbox("pi ++fleet +kept +a");
+    for (let i = 0; i < 8; i++) await h.advance(500);
+    const text = await pending;
+    // The mailbox already shows ++fleet and +kept as the line asks; both are asked of the agent all the same.
+    expect(text.split("\n").slice(0, 4)).toEqual([
+      "agent-mail: subscribe +fleet failed; the wiring stopped there.",
+      "why: agent-mail exited 4: process 812 on hera holds pi's reader lock; this Pi started that process",
+      "done before it: dropped +old",
+      "asked of the agent: ++fleet, +kept, +a (3 calls, through this session's own agent-mail server, which holds the lock); its answer says what each call did, and /mail shows the result.",
+    ]);
+    expect(h.wakes.length).toBe(1);
+    expect(h.wakes[0].text).toContain(
+      '1. subscribe {"channel": "fleet", "wake": true, "write": false}; 2. subscribe {"channel": "kept", "wake": false, "write": false}; 3. subscribe {"channel": "a", "wake": false, "write": false}.',
+    );
   });
 
   test("no words of agent-mail's JSON answers reach /mail or /mailbox either: a settings value in a refusal stays out", async () => {
@@ -1882,6 +1955,40 @@ describe("/mailbox NAME for a session whose title gives no name", () => {
       expect(state.bound).toBeNull();
       expect(h.stored).toEqual([]);
       expect(h.runs.some((args) => args[0] === "subscribe")).toBe(false);
+    }
+  });
+
+  test("a reader lock file that cannot be opened is not another session: no other name is asked for", async () => {
+    const said = (name: string) => `another session reads ${name}'s mail on this host: its reader lock is held by unknown (Permission denied)`;
+    const { h, state } = nameless(RESERVED, (name) => taken(name, "lock", said(name)));
+    await h.controller.start("tui");
+    const text = await h.controller.mailbox("nix-config +a");
+    expect(text.split("\n")).toEqual([
+      "agent-mail: nix-config was not bound: agent-mail could not open nix-config's reader lock file (a fault of the file or its directory; nothing says that another session reads nix-config). Nothing was changed.",
+      "next: agent-mail keeps its lock files in its runtime directory (`$AGENT_MAIL_RUNTIME_DIR`, else `/tmp/agent-mail-<your uid>`): it must be a directory of yours with mode 0700, and the files in it yours. Put that right, then run /mailbox nix-config again; the name itself is not at fault.",
+    ]);
+    expect(text).not.toContain("in use");
+    expect(text).not.toContain("another name");
+    expect(state.bound).toBeNull();
+    expect(h.stored).toEqual([]);
+    expect(h.runs.some((args) => args[0] === "subscribe")).toBe(false);
+  });
+
+  test("a refusal of taken that is not about the name does not ask for another name", async () => {
+    const refusals: Array<[string, string, string[]]> = [
+      ["unsafe_runtime_dir", "cannot use the runtime directory /tmp/agent-mail-501: Permission denied", [
+        "agent-mail: scratch was not bound: agent-mail cannot use its runtime directory. Nothing was changed.",
+        "next: agent-mail keeps its lock files in its runtime directory (`$AGENT_MAIL_RUNTIME_DIR`, else `/tmp/agent-mail-<your uid>`): it must be a directory of yours with mode 0700, and the files in it yours. Put that right, then run /mailbox scratch again.",
+      ]],
+      ["mailbox_missing", "mailbox /h/Mailbox does not exist", ["agent-mail: scratch was not bound: the mailbox directory does not exist. Nothing was changed."]],
+    ];
+    for (const [error, problem, lines] of refusals) {
+      const { h, state } = nameless(RESERVED, () => json({ v: 1, agent_mail: "2.6.0", name: "scratch", error, problem }, 1));
+      await h.controller.start("tui");
+      const text = await h.controller.mailbox("scratch +a");
+      expect(text.split("\n")).toEqual(lines);
+      expect(text).not.toContain("name this session");
+      expect(state.bound).toBeNull();
     }
   });
 

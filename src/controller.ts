@@ -255,7 +255,8 @@ type Holder = "own" | "other" | "unknown";
  * repeated (see Refusal): a reason that is not recognized is said to be one, and the next step
  * says where John can read it.
  */
-function stepReason(result: RunResult, refusal: Refusal, name: string, channel: string, holder: Holder): string {
+function stepReason(result: RunResult, refusal: Refusal, name: string, channel: string, holder: Holder, thrown: string | null): string {
+  if (thrown !== null) return `this extension could not run agent-mail for the step: an internal error of its own (${thrown})`;
   if (result.spawnError || result.timedOut || result.truncated) return describeFailure(result, null);
   const said = ((): string => {
     switch (refusal.kind) {
@@ -307,12 +308,13 @@ function stepReason(result: RunResult, refusal: Refusal, name: string, channel: 
 }
 
 const AGAIN = "run the same /mailbox line again: what is already done stays as it is";
+const RUNTIME =
+  "agent-mail keeps its lock files in its runtime directory (`$AGENT_MAIL_RUNTIME_DIR`, else `/tmp/agent-mail-<your uid>`): it must be a directory of yours with mode 0700, and the files in it yours";
 const VERSIONS = "/reload this Pi session, and restart it if /mail still names the old agent-mail version";
 
 /** What John can do about a /mailbox step that failed: one line, chosen by how the run failed. */
-function nextStep(result: RunResult, refusal: Refusal, name: string, channel: string, holder: Holder): string {
-  const runtime =
-    "agent-mail keeps its lock files in its runtime directory (`$AGENT_MAIL_RUNTIME_DIR`, else `/tmp/agent-mail-<your uid>`): it must be a directory of yours with mode 0700, and the files in it yours";
+function nextStep(result: RunResult, refusal: Refusal, name: string, channel: string, holder: Holder, thrown: string | null): string {
+  if (thrown !== null) return `next: ${AGAIN}. If it fails the same way, /reload this Pi session.`;
   const doctor = `\`agent-mail doctor ${name}\` in a shell says what is wrong with the mailbox and the settings in agent-mail's own words, and writes nothing`;
   if (result.spawnError) return `next: /reload this Pi session, since a switch may have replaced the agent-mail program it runs; then ${AGAIN}.`;
   if (result.timedOut) {
@@ -347,7 +349,7 @@ function nextStep(result: RunResult, refusal: Refusal, name: string, channel: st
     case "lock_file":
     case "turn_lock":
     case "runtime_dir":
-      return `next: ${runtime}. Put that right, then ${AGAIN}.`;
+      return `next: ${RUNTIME}. Put that right, then ${AGAIN}.`;
     case "not_session":
     case "unknown_option":
       return `next: this agent-mail and this extension are of different versions (/mail names agent-mail's): ${VERSIONS}; then ${AGAIN}.`;
@@ -598,6 +600,9 @@ export class Controller {
     if (this.stopped) return;
     const taken = result.spawnError || result.timedOut || result.truncated ? null : parseTaken(result.stdout);
     if (taken === null || taken.kind === "invalid" || taken.kind === "error") return unbind(said);
+    if (taken.kind === "lock_file") {
+      return unbind(`the name ${stored}, which /mailbox gave this Pi session, was not bound again: agent-mail could not open its reader lock file (a fault of the file or its directory, not another session). ${RUNTIME}`);
+    }
     if (taken.kind === "taken" && taken.by !== "host") {
       return unbind(`the name ${stored}, which /mailbox gave this Pi session, is in use now: ${taken.why}`);
     }
@@ -1175,6 +1180,9 @@ export class Controller {
    * Never rejects.
    */
   async mailbox(args: string): Promise<string> {
+    // What agent-mail has accepted so far and the step in hand, for the notice of a failure that nothing foresaw.
+    const accepted: JoinStep[] = [];
+    let current: JoinStep | null = null;
     try {
       if (this.stopped) return "agent-mail: stopped";
       const line = parseJoinLine(args);
@@ -1233,7 +1241,6 @@ export class Controller {
       // What agent-mail accepted is not yet what the mailbox has: a pin in the settings overrides a
       // subscribe's flags, and a run can fail after its change was saved. So every list below is
       // made from the mailbox as read afterwards, and says so when it could not be read.
-      const accepted: JoinStep[] = [];
       const readBack = async (): Promise<MailStatus | null> => {
         await this.refresh();
         return this.stale ? null : this.status;
@@ -1244,9 +1251,20 @@ export class Controller {
         return [`done before it: ${accepted.map((one) => effectLabel(now, one)).join(", ")}`];
       };
       for (const [index, step] of steps.entries()) {
-        const result = await this.locked(step.args);
+        // A run that throws is a failed step like any other: the notice still names the step,
+        // what the mailbox has, and what to do.
+        current = step;
+        let result: RunResult;
+        let thrown: string | null = null;
+        try {
+          result = await this.locked(step.args);
+        } catch (error) {
+          this.fail(error);
+          thrown = errorKind(error);
+          result = { code: null, signal: null, stdout: "", stderr: "", timedOut: false, truncated: false, aborted: false, spawnError: null };
+        }
         if (this.stopped) return "agent-mail: stopped";
-        if (result.code === 0) {
+        if (thrown === null && result.code === 0) {
           accepted.push(step);
           continue;
         }
@@ -1260,27 +1278,35 @@ export class Controller {
         const open = now === null ? left : left.filter((one) => !stepHolds(now, one));
         const head = [
           `agent-mail: ${step.op} +${step.channel} failed; the wiring stopped there.`,
-          `why: ${stepReason(result, refusal, name, step.channel, holder)}`,
+          `why: ${stepReason(result, refusal, name, step.channel, holder, thrown)}`,
           ...note,
           ...doneLine(now),
-          ...(held.length > 0 ? [`in effect all the same: ${held.map(pendingLabel).join(", ")} (the mailbox has it as the line asks: agent-mail saves a change before it answers, or it was so before)`] : []),
         ];
         // Before agent-mail 2.6 the session's own server keeps the lock while it lives, and only
-        // it can change the subscriptions then. A holder that this Pi did not start is another
-        // reader, which no call of the agent's can pass, and a lock file that cannot be opened
-        // is held by no one: those are refusals like any other.
+        // it can change the subscriptions then: every step that is left goes to it, as it always
+        // did, the ones the mailbox already shows among them (a subscribe is what records a
+        // subscription, whatever a pin in the settings shows meanwhile). A holder that this Pi
+        // did not start is another reader, which no call of the agent's can pass, and a lock
+        // file that cannot be opened is held by no one: those are refusals like any other.
         const maybeServer = refusal.kind === "lock_held" || refusal.kind === "silent" || refusal.kind === "unrecognized";
-        if (result.code === NOT_READER && !this.native && holder !== "other" && maybeServer && open.length > 0) {
-          return this.handOver(name, head, open, refusal, holder);
+        if (thrown === null && result.code === NOT_READER && !this.native && holder !== "other" && maybeServer) {
+          return this.handOver(name, head, left, refusal, holder);
         }
+        const next = nextStep(result, refusal, name, step.channel, holder, thrown);
         if (now === null) {
           return [
             ...head,
             `not checked: agent-mail did not answer afterwards, so whether ${left.map(pendingLabel).join(", ")} took effect is not known; /mail shows the subscriptions once it answers.`,
-            nextStep(result, refusal, name, step.channel, holder),
+            next,
           ].join("\n");
         }
-        return [...head, ...(open.length > 0 ? [`not done: ${open.map(pendingLabel).join(", ")}`] : []), nextStep(result, refusal, name, step.channel, holder), this.details()].join("\n");
+        return [
+          ...head,
+          ...(held.length > 0 ? [`in effect all the same: ${held.map(pendingLabel).join(", ")} (the mailbox has it as the line asks: agent-mail saves a change before it answers, or it was so before)`] : []),
+          ...(open.length > 0 ? [`not done: ${open.map(pendingLabel).join(", ")}`] : []),
+          next,
+          this.details(),
+        ].join("\n");
       }
       const now = await readBack();
       if (this.stopped) return "agent-mail: stopped";
@@ -1293,7 +1319,14 @@ export class Controller {
       return [...note, `agent-mail: ${name} joined: ${joined}`, woke].join("\n");
     } catch (error) {
       this.fail(error);
-      return `agent-mail: /mailbox failed: ${errorKind(error)}`;
+      const at: JoinStep | null = current;
+      return [
+        at === null
+          ? `agent-mail: /mailbox failed before any subscription step: an internal error of this extension (${errorKind(error)}).`
+          : `agent-mail: ${at.op} +${at.channel} failed; the wiring stopped there.\nwhy: an internal error of this extension while it handled that step (${errorKind(error)})`,
+        accepted.length > 0 ? `accepted before it, and not read back: ${accepted.map((one) => one.label).join(", ")}` : "nothing was accepted before it.",
+        `next: /mail shows the subscriptions as the mailbox has them. Then ${AGAIN}. If it fails the same way, /reload this Pi session.`,
+      ].join("\n");
     }
   }
 
@@ -1312,7 +1345,21 @@ export class Controller {
       const why = result.code === 2 ? "naming a session with /mailbox needs agent-mail 2.6 or later" : describeFailure(result, null);
       return `agent-mail: ${shown} was not bound (${why}). Nothing was changed.`;
     }
-    if (parsed.kind === "error") return `agent-mail: ${shown} cannot be this session's mailbox name: ${parsed.problem}. Nothing was changed.\n${NAME_HINT}`;
+    if (parsed.kind === "lock_file") {
+      return [
+        `agent-mail: ${shown} was not bound: agent-mail could not open ${shown}'s reader lock file (a fault of the file or its directory; nothing says that another session reads ${shown}). Nothing was changed.`,
+        `next: ${RUNTIME}. Put that right, then run /mailbox ${shown} again; the name itself is not at fault.`,
+      ].join("\n");
+    }
+    if (parsed.kind === "error") {
+      // Only a refusal of the name itself is answered with "choose another name".
+      if (parsed.error === "invalid_name" || parsed.error === "reserved_name") {
+        return `agent-mail: ${shown} cannot be this session's mailbox name: ${parsed.problem}. Nothing was changed.\n${NAME_HINT}`;
+      }
+      const lines = [`agent-mail: ${shown} was not bound: ${parsed.problem}. Nothing was changed.`];
+      if (parsed.error === "unsafe_runtime_dir") lines.push(`next: ${RUNTIME}. Put that right, then run /mailbox ${shown} again.`);
+      return lines.join("\n");
+    }
     if (parsed.kind === "taken" && parsed.by !== "host") {
       return `agent-mail: ${shown} is in use: ${parsed.why}. Nothing was changed; give this session another name.`;
     }

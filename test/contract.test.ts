@@ -206,7 +206,7 @@ describe("parseHandoverHead", () => {
 
   test("a refusal is an error with its problem", () => {
     const refusal = JSON.stringify({ v: 1, agent_mail: "2.6.0", name: "pi", error: "not_reader", problem: "another reader holds it" });
-    expect(parseHandoverHead(refusal)).toEqual({ kind: "error", error: "not_reader", problem: "another process holds the name's reader lock, or its turn" });
+    expect(parseHandoverHead(refusal)).toEqual({ kind: "error", error: "not_reader", problem: "another process holds the name's reader lock or its turn, or a lock file cannot be opened" });
     const own = "another reader of pi holds its lock (812@hera session 4242); if that is your MCP server, use its receive and subscribe tools, and run agent-mail watch pi --doorbell to be woken";
     expect(parseHandoverHead(JSON.stringify({ v: 1, agent_mail: "2.6.0", name: "pi", error: "not_reader", problem: own }))).toEqual({ kind: "error", error: "not_reader", problem: own });
   });
@@ -248,6 +248,15 @@ describe("parseTaken", () => {
         if (odd !== said[by]) expect(parseTaken(answer({ by, taken: odd }))).toEqual({ kind: "taken", name: "mail-dev", by, why: otherwise[by] });
       }
     }
+  });
+
+  test("a reader lock file that cannot be opened is not a name in use", () => {
+    // agent-mail 2.6.0 words it as a held lock with "unknown (REASON)" for a holder; no session is known to read the name.
+    const said = "another session reads mail-dev's mail on this host: its reader lock is held by unknown (Permission denied)";
+    expect(parseTaken(answer({ by: "lock", taken: said }))).toEqual({ kind: "lock_file", name: "mail-dev" });
+    // A holder that is merely not named is still a holder.
+    expect(parseTaken(answer({ by: "lock", taken: said.replace(" (Permission denied)", "") }))).toMatchObject({ kind: "taken", by: "lock" });
+    expect(parseTaken(answer({ by: "doorbell", taken: said }))).toMatchObject({ kind: "taken", by: "doorbell" });
   });
 
   test("a reserved or invalid name is an error with agent-mail's words", () => {

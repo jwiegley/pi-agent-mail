@@ -287,7 +287,12 @@ describe.skipIf(!NATIVE)("agent-mail 2.6 as the extension's reader, for real", (
     const lockFile = readdirSync(runtime).find((entry) => entry.endsWith("-locked.reader")) as string;
     chmodSync(join(runtime, lockFile), 0o000);
     const shut = await run(["subscribe", "locked", "wired", ...mine], elsewhere);
+    const asked = await run(["taken", "locked", "--parent", String(process.pid)], elsewhere);
     chmodSync(join(runtime, lockFile), 0o600);
+    // taken words it as a name in use; the extension reads that no session is known to read the name.
+    expect(asked.stdout).toContain('"by": "lock"');
+    expect(asked.stdout).toContain("its reader lock is held by unknown (");
+    expect(parseTaken(asked.stdout)).toEqual({ kind: "lock_file", name: "locked" });
     expect(shut.code).toBe(4);
     expect(shut.stderr).toContain("holds its lock (unknown (");
     expect(parseRefusal(shut.stderr, "locked", "wired")).toEqual({ kind: "lock_file" });
