@@ -730,6 +730,24 @@ describe.skipIf(!ASKS)("/mailbox creates a channel, for real", () => {
     expect(channelsIn(first)).toEqual(["+fleet"]);
     expect(channelsIn(second)).toEqual(["+fleet"]);
     expect(said.lines.join("\n")).not.toContain(root);
+    // The settings change to a directory that does not exist, whose name holds a line that reads as the first mailbox's:
+    // the real doctor quotes it in a finding, and that line names no directory this session reads.
+    writeFileSync(config, JSON.stringify({ dir: first }));
+    const crafted = `${join(root, "gone")}\nmailbox ${first}: marked with .agent-mail-mailbox-v2\nrest`;
+    const forged = await joinAs("mover", moving, "mover ++wanted", [
+      true,
+      () => {
+        writeFileSync(config, JSON.stringify({ dir: crafted }));
+        return "typed after the settings changed";
+      },
+    ]);
+    const report = spawnSync(PROGRAM as string, ["doctor", "mover"], { env: moving, encoding: "utf8" }).stdout.split("\n");
+    expect(report).toContain(`mailbox ${first}: marked with .agent-mail-mailbox-v2`);
+    expect(forged.dialogs.length).toBe(2);
+    expect(forged.lines[0]).toContain("agent-mail: +wanted was not created, though you confirmed it: the mailbox directory this session reads is not the one it read when the line was typed");
+    expect(channelsIn(first)).toEqual(["+fleet"]);
+    expect(channelsIn(second)).toEqual(["+fleet"]);
+    writeFileSync(config, JSON.stringify({ dir: second }));
     // Run again, as the notice says: John is asked again, and the channel is made where the session reads now.
     const again = await joinAs("mover", moving, "mover ++wanted", [true, "typed again"]);
     expect(again.lines[0]).toBe("agent-mail: created +wanted, with the purpose: typed again");

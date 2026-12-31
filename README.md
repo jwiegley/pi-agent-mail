@@ -58,8 +58,10 @@ that fits a class name also fits a value. A Python traceback is a crash whatever
 and of it only a listed class at the start of an unindented line is named. A lock's holder is
 named by its process ids, never by the host in its line. A
 step whose run throws is reported like any failed step, with the step, what was wired and what to
-do. Before agent-mail 2.6, every step that is left goes to the agent, the ones the mailbox already
-shows among them: a subscribe is what records a subscription, whatever a pin shows meanwhile. For
+do. Before agent-mail 2.6, when the session's own server holds the lock, every step that is left
+goes to the agent, the ones the mailbox already shows among them: a subscribe is what records a
+subscription, whatever a pin shows meanwhile. The one exception is a line that created a channel,
+which is never handed over (see below). For
 `/mailbox NAME`, a reader lock file that cannot be opened is not a name in use: the notice names
 the runtime directory and asks for no other name. Once every step was accepted the line has
 joined, and a check for waiting mail that fails afterwards is reported as that, never as a failed
@@ -90,13 +92,15 @@ reads another mailbox now. When the directory cannot be established, or when age
 plain answer to whether a channel exists (a timeout, an internal error, any refusal but its exact
 refusal of that channel's name for that session), the line stops before John is asked anything and
 before any subscription is changed: a failed question is never read as a missing channel. The
-directory counts only from a doctor report that names exactly one mailbox, has that line's ending
-on no other line (a directory name with a line break in it is reported on two), wrote nothing to
-standard error and ended as doctor ends. An answer about a channel counts only from a run that
+directory counts only from a doctor report read by its structure: doctor's own first line, then
+the mailbox line at once or after doctor's own findings about that same directory in their exact
+words, exactly one such line, its ending on no other line (a name with a line break in it can put
+a line that looks like one anywhere), nothing on standard error, and an ending as doctor ends. An answer about a channel counts only from a run that
 wrote nothing to standard error, names an agent-mail of 2.5 or later and ended as such an answer
-ends, and agent-mail's refusal of a name only from a run that ended as its refusals end. What the
-light last read is trusted for which channels exist only when the refresh at the start of the line
-succeeded; after one that failed, every topic is asked about. Before
+ends, and agent-mail's refusal of a name only from a run that ended as its refusals end. An answer in
+JSON that names a key twice is no answer. When the refresh at the start of the line fails, neither
+the subscriptions nor agent-mail's version is known, so a Pi with dialogs asks agent-mail and John
+nothing more and changes no subscription. Before
 agent-mail 2.6, a line that created a channel is never handed to the agent's own server, which
 takes no directory: when that server holds the lock, the notice says to run the line again in a
 few minutes. A line whose channels all exist asks for no directory and is wired as it always was.

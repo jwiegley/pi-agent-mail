@@ -2514,28 +2514,108 @@ describe("/mailbox: the join line, wired by the extension", () => {
     expect(await pending).not.toContain("/mailbox creates no channel here");
   });
 
-  test("after a refresh that failed, an old answer is not trusted for which channels exist: every topic is asked about, and nothing is dropped on the way", async () => {
-    // The session was subscribed to +old when the light was last read. Since then +old has gone from the mailbox,
-    // and the refresh at the start of the line times out, so that old reading is all there is.
-    let stale = false;
-    const w = world({ probe: (channel) => (stale && channel === "old" ? { ...ok(""), code: null, timedOut: true } : undefined) });
-    const script: Script = (args) => (stale && unpinned(args).join(" ") === "pending pi --format json" ? { ...ok(""), code: null, timedOut: true } : w.script(args));
-    const h = harness(script);
-    await h.controller.start("tui");
-    stale = true;
-    const j = john();
-    const lines = (await h.controller.mailbox("pi +old ++new", j.ask)).split("\n");
-    // +old is asked about though the old reading lists it, and its unclear answer stops the line before any dialog or step.
-    expect(h.runs.filter((args) => args.includes("--channel")).map((args) => args[args.indexOf("--channel") + 1])).toEqual(["fleet", "old", "new"]);
-    expect(j.dialogs).toEqual([]);
-    expect(lines[0]).toBe("agent-mail: whether +old exists could not be established: agent-mail gave no usable answer when it was asked. You were asked nothing.");
-    expect(wiring(h)).toEqual([]);
-    expect(creations(h)).toEqual([]);
+  test("after a refresh that failed, nothing is asked of agent-mail or of John, and nothing is changed: the last reading may be of another agent-mail", async () => {
+    // The light last read agent-mail 2.6.0 and a subscription to +old. Then the refresh at the start of the line fails:
+    // with a timeout, and with an answer from an agent-mail 2.4.1, whose `pending --channel` would publish the pin.
+    const failures: Array<() => RunResult> = [
+      () => ({ ...ok(""), code: null, timedOut: true }),
+      () => json({ v: 1, agent_mail: "2.4.1", name: "pi", error: "mailbox_unreadable", problem: "mailbox /h/secret-text cannot be read (Permission denied)" }, 1),
+      () => json(status({ agent_mail: "2.4.1", name: "another" })),
+    ];
+    for (const fail of failures) {
+      let stale = false;
+      const w = world();
+      const script: Script = (args) => (stale && unpinned(args).join(" ") === "pending pi --format json" ? fail() : w.script(args));
+      const h = harness(script);
+      await h.controller.start("tui");
+      stale = true;
+      const j = john();
+      const lines = (await h.controller.mailbox("pi +old ++new", j.ask)).split("\n");
+      expect(lines.slice(0, 4)).toEqual([
+        "agent-mail: /mailbox did not wire this line: agent-mail gave no usable answer when it was asked for this session's subscriptions, so neither they nor its version could be established. You were asked nothing.",
+        "wired: nothing. No channel was created, and no subscription was changed.",
+        "not wired: +fleet, +old, ++new",
+        `next: ${AGAIN}. If it answers this again, ${DOCTOR}.`,
+      ]);
+      expect(j.dialogs).toEqual([]);
+      // No question about a channel, no doctor, no creation, no step.
+      expect(h.runs.some((args) => args.includes("--channel") || args[0] === "doctor" || args[0]?.startsWith("--dir"))).toBe(false);
+      expect(wiring(h)).toEqual([]);
+      expect(lines.join("\n")).not.toContain("secret-text");
+    }
     // With a fresh reading the subscribed channels are not asked about again.
     const fresh = harness(world().script);
     await fresh.controller.start("tui");
     await fresh.controller.mailbox("pi +old ++new", john(false).ask);
     expect(fresh.runs.filter((args) => args.includes("--channel")).map((args) => args[args.indexOf("--channel") + 1])).toEqual(["new", "new"]);
+  });
+
+  test("an answer in JSON that names a key twice is no answer: John is not asked, and nothing is created", async () => {
+    const missing = '{"name": "there", "unread": 0, "wake": false, "write": false, "pinned": true, "missing": false, "missing": true}';
+    const head = '"v": 1, "agent_mail": "2.6.0", "name": "pi"';
+    const full = `"host": "hera", "paused": false, "direct": 0, "broadcast": 0, "channels": [${missing}], "write_targets": [], "default_channel": "fleet", "ring": null, "last_delivery": null`;
+    const contradictions: RunResult[] = [
+      ok(`{${head}, ${full}}\n`),
+      // An internal error, overwritten by agent-mail's refusal of the name.
+      ok(`{${head}, "error": "internal_error", "problem": "KeyError; see the agent-mail log", "error": "bad_setting", "problem": "--channels is ['there']; the channel name 'there' is reserved"}\n`, 1),
+      ok(`{${head}, "error": "bad_setting", "problem": "--channels is ['there']; the channel name 'there' is reserved", "name": "another", "name": "pi"}\n`, 1),
+    ];
+    for (const answer of contradictions) {
+      const w = world({ extra: ["there"], probe: (channel) => (channel === "there" ? answer : undefined) });
+      const h = harness(w.script);
+      await h.controller.start("tui");
+      const j = john();
+      const text = await h.controller.mailbox("pi +there", j.ask);
+      expect(j.dialogs).toEqual([]);
+      expect(text.split("\n")[0]).toBe("agent-mail: whether +there exists could not be established: agent-mail gave no usable answer when it was asked. You were asked nothing.");
+      expect(creations(h)).toEqual([]);
+      expect(wiring(h)).toEqual([]);
+    }
+  });
+
+  test("a doctor report is read by its structure: a line that looks like a mailbox line anywhere else establishes no directory", async () => {
+    const MARKED = "marked with .agent-mail-mailbox-v2";
+    const reports: string[] = [
+      // A directory that does not exist and has a line break in its name: doctor's finding quotes it, and its middle line names another mailbox.
+      `agent-mail doctor: 1 finding(s)\nfinding: mailbox /h/gone\nmailbox /m: ${MARKED}\nrest does not exist\n`,
+      `agent-mail doctor: 1 finding(s)\nfinding: mailbox /h/gone\nmailbox /m: ${MARKED}\nrest has no .agent-mail-mailbox-v2, so agent-mail refuses it; run agent-mail init there\nfile system: x\npaused: no\nconfig: /c (read)\n`,
+      `agent-mail doctor: 1 finding(s)\nfinding: mailbox /h/gone\nmailbox /m: ${MARKED}\nrest cannot be read (Permission denied)\n`,
+      // A finding before the mailbox line that is not doctor's own about that directory, in its exact words.
+      `agent-mail doctor: 1 finding(s)\nfinding: mailbox /h/other cannot be written; agent-mail writes each send, claim and archived copy there, so check that you own it and that its mode lets you write in it (0700)\nmailbox /m: ${MARKED}\npaused: no\n`,
+      `agent-mail doctor: 1 finding(s)\nfinding: something else\nmailbox /m: ${MARKED}\npaused: no\n`,
+      `agent-mail doctor: 1 finding(s)\nfinding: mailbox /m belongs to another user (uid x1); agent-mail expects your own mailbox, and refuses the files another user owns\nmailbox /m: ${MARKED}\npaused: no\n`,
+      // No first line of doctor's, or one that is not it.
+      `mailbox /m: ${MARKED}\npaused: no\n`,
+      `agent-mail doctor: some finding(s)\nmailbox /m: ${MARKED}\npaused: no\n`,
+      `something first\nagent-mail doctor: 0 finding(s)\nmailbox /m: ${MARKED}\npaused: no\n`,
+    ];
+    for (const report of reports) {
+      // As the settings change while the dialog is open: the first report is the true one, every later one the crafted one.
+      const w = world({ doctor: (call) => (call === 1 ? DOCTOR_TEXT("/m") : ok(report, 1)) });
+      const h = harness(w.script);
+      await h.controller.start("tui");
+      const lines = (await h.controller.mailbox("pi ++new", john(true, "p").ask)).split("\n");
+      expect(lines[0]).toBe("agent-mail: +new was not created, though you confirmed it: the mailbox directory this session reads is not the one it read when the line was typed (agent-mail's settings changed meanwhile), or it can no longer be established.");
+      expect(creations(h)).toEqual([]);
+      expect(wiring(h)).toEqual([]);
+      // And as the first report: nothing is asked.
+      const first = harness(world({ doctor: () => ok(report, 1) }).script);
+      await first.controller.start("tui");
+      const j = john();
+      expect((await first.controller.mailbox("pi ++new", j.ask)).split("\n")[0]).toContain("the mailbox directory this session reads could not be established");
+      expect(j.dialogs).toEqual([]);
+    }
+    // doctor's own findings about the directory itself, before its mailbox line, leave the directory established.
+    const own = [
+      "finding: mailbox /m cannot be written; agent-mail writes each send, claim and archived copy there, so check that you own it and that its mode lets you write in it (0700)",
+      "finding: pi's archive /m/.pi-read cannot be read, written and searched; agent-mail keeps each copy it delivers there, so check that you own it and that its mode lets you read, write and search it (0700)",
+      "finding: mailbox /m belongs to another user (uid 502); agent-mail expects your own mailbox, and refuses the files another user owns",
+    ];
+    for (const finding of own) {
+      const h = harness(world({ doctor: () => ok(`agent-mail doctor: 1 finding(s)\n${finding}\nmailbox /m: ${MARKED}\npaused: no\n`, 1) }).script);
+      await h.controller.start("tui");
+      expect((await h.controller.mailbox("pi +new", john(true, "p").ask)).split("\n")[0]).toBe("agent-mail: created +new, with the purpose: p");
+    }
   });
 
   test("a Pi with notices and no dialog, whose agent-mail refuses its settings, is still told how a channel is made by hand", async () => {

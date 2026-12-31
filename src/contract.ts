@@ -309,6 +309,47 @@ function host(value: unknown): string {
   return value;
 }
 
+/**
+ * True when an object in the JSON text BODY names a key twice. agent-mail never writes that, and
+ * a parser keeps only the last value, so such a text can say two things at once.
+ */
+function repeatsKey(body: string): boolean {
+  const stack: Array<Set<string> | null> = [];
+  let expectKey = false;
+  for (let i = 0; i < body.length; i++) {
+    const c = body[i];
+    if (c === '"') {
+      let j = i + 1;
+      while (j < body.length && body[j] !== '"') j += body[j] === "\\" ? 2 : 1;
+      if (expectKey) {
+        const top = stack[stack.length - 1];
+        let key: unknown;
+        try {
+          key = JSON.parse(body.slice(i, j + 1));
+        } catch {
+          return true;
+        }
+        if (top && typeof key === "string") {
+          if (top.has(key)) return true;
+          top.add(key);
+        }
+        expectKey = false;
+      }
+      i = j;
+    } else if (c === "{") {
+      stack.push(new Set());
+      expectKey = true;
+    } else if (c === "[") {
+      stack.push(null);
+      expectKey = false;
+    } else if (c === "}" || c === "]") {
+      stack.pop();
+      expectKey = false;
+    } else if (c === ",") expectKey = stack[stack.length - 1] != null;
+  }
+  return false;
+}
+
 function decode(text: string): Record<string, unknown> {
   if (Buffer.byteLength(text, "utf8") > MAX_STATUS_BYTES) refuse("the status is longer than 64 KiB");
   const body = text.replace(/\r?\n$/, "");
@@ -320,6 +361,7 @@ function decode(text: string): Record<string, unknown> {
     refuse("the status is not JSON");
   }
   if (!isObject(value)) refuse("the status is not a JSON object");
+  if (repeatsKey(body)) refuse("the status names a key twice");
   if (value.v !== 1) refuse("the status is not contract version 1");
   if (typeof value.agent_mail !== "string" || !VERSION_RE.test(value.agent_mail)) refuse("agent_mail is not a version");
   return value;

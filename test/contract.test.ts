@@ -417,6 +417,27 @@ describe("the words shown from a fixed list", () => {
   });
 });
 
+describe("an answer that names a key twice", () => {
+  test("is refused whole by every reader of agent-mail's JSON, wherever the key stands", () => {
+    const twice = [
+      '{"v": 1, "agent_mail": "2.6.0", "name": "pi", "error": "internal_error", "problem": "x", "error": "bad_setting"}',
+      '{"v": 1, "v": 1, "agent_mail": "2.6.0", "name": "pi", "error": "no_identity", "problem": "x"}',
+      '{"v": 1, "agent_mail": "2.6.0", "name": "pi", "error": "x", "problem": "a \\" quote, {, [ and , in text", "problem": "b"}',
+    ];
+    for (const text of twice) {
+      expect(parseStatus(text)).toEqual({ kind: "invalid", reason: "the status names a key twice" });
+      expect(parseTaken(text).kind).toBe("invalid");
+      expect(parseHandoverHead(text).kind).toBe("invalid");
+    }
+    const nested = line({ ...SUCCESS }).replace('"missing":false', '"missing":false,"missing":true');
+    expect(nested).toContain('"missing":false,"missing":true');
+    expect(parseStatus(nested)).toEqual({ kind: "invalid", reason: "the status names a key twice" });
+    // The same key in two objects, and text that only looks like a key, are no repetition.
+    expect(parseStatus(line({ ...SUCCESS, channels: [SUCCESS.channels[0], { ...SUCCESS.channels[0], name: "other" }] })).kind).toBe("ok");
+    expect(parseStatus('{"v": 1, "agent_mail": "2.6.0", "name": null, "error": "no_identity", "problem": "\\"error\\": \\"x\\", {\\"error\\": 1}"}').kind).toBe("error");
+  });
+});
+
 describe("errorKind", () => {
   test("an exception is shown by its class and errno code, never by its message", () => {
     expect(errorKind(new Error("spawn /h/secret-text/agent-mail ENOENT"))).toBe("Error");

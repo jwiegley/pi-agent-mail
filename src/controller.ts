@@ -1346,6 +1346,19 @@ export class Controller {
       // Asking whether a channel exists must write nothing. Before agent-mail 2.5 a `pending` that
       // pins a channel publishes it in the session's member record as a subscription, so with an
       // older agent-mail nothing is asked and nothing is created: the line is wired as it always was.
+      // After a refresh that failed, neither the session's subscriptions nor agent-mail's version
+      // is known: the last reading may be of another agent-mail. Nothing is asked of agent-mail
+      // or of John on the strength of it, and no subscription is changed.
+      if (ask !== null && this.stale) {
+        return [
+          ...note,
+          "agent-mail: /mailbox did not wire this line: agent-mail gave no usable answer when it was asked for this session's subscriptions, so neither they nor its version could be established. You were asked nothing.",
+          "wired: nothing. No channel was created, and no subscription was changed.",
+          `not wired: ${plan(status, []).filter((step) => step.op === "subscribe").map(pendingLabel).join(", ")}`,
+          `next: ${AGAIN}. If it answers this again, \`agent-mail doctor ${name}\` in a shell says what is wrong with the mailbox and the settings in agent-mail's own words, and writes nothing.`,
+          this.details(),
+        ].join("\n");
+      }
       if (ask !== null && versionAtLeast(status.agentMail, 2, 5)) {
         const made = await this.createMissing(name, status, all.map((spec) => spec.channel), ask, note, plan(status, []).map(pendingLabel).join(", "), !this.stale);
         if (this.stopped) return "agent-mail: stopped";
@@ -1522,21 +1535,33 @@ export class Controller {
     // doctor exits 0, or 1 when it has findings. A report that was cut short for its length
     // (this extension ended the run) still holds the line whole; any other ending settles nothing.
     if (!result.truncated && (result.signal !== null || (result.code !== 0 && result.code !== 1))) return null;
+    if (result.stderr.trim() !== "") return null;
+    // The report is read by its structure, never by a search: its first line is doctor's own,
+    // and the mailbox line follows it at once, or after doctor's own findings about that same
+    // directory in their exact words. A name with a line break in it (the directory's, or a
+    // file's that doctor quotes) can put a line that looks like a mailbox line anywhere else.
     const lines = result.stdout.split("\n");
-    // Exactly one line may name the mailbox: two of them, which a directory name with a line
-    // break in it produces, say nothing certain.
+    if (!/^agent-mail doctor: [0-9]{1,6} finding\(s\)$/.test(lines[0] ?? "")) return null;
     const named = lines.flatMap((line, index) => (line.startsWith("mailbox ") ? [index] : []));
-    if (named.length !== 1 || result.stderr.trim() !== "") return null;
+    if (named.length !== 1) return null;
     const at = named[0] as number;
     if (at >= lines.length - 1) return null;
-    // A directory name with a line break in it puts the line's ending on a later line, and
-    // leaves a shorter, wrong directory on this one: an ending anywhere else settles nothing.
     const endings = [": ~/Mailbox, which needs no marker", ": marked with .agent-mail-mailbox-v2"];
     if (lines.some((line, index) => index !== at && endings.some((ending) => line.endsWith(ending)))) return null;
     // As agent-mail names it, a relative directory among them: agent-mail resolves it from the
     // directory it runs in, which is this Pi's for every run of this extension.
     const dir = /^mailbox (.+): (?:~\/Mailbox, which needs no marker|marked with \.agent-mail-mailbox-v2)$/.exec(lines[at] as string)?.[1];
-    return dir === undefined || dir.includes("\0") ? null : dir;
+    if (dir === undefined || dir.includes("\0")) return null;
+    const unwritable = `finding: mailbox ${dir} cannot be written; agent-mail writes each send, claim and archived copy there, so check that you own it and that its mode lets you write in it (0700)`;
+    const archive =
+      `finding: ${name}'s archive ${dir}${dir.endsWith("/") ? "" : "/"}.${name}-read cannot be read, written and searched; ` +
+      "agent-mail keeps each copy it delivers there, so check that you own it and that its mode lets you read, write and search it (0700)";
+    const [owner, owned] = [`finding: mailbox ${dir} belongs to another user (uid `, "); agent-mail expects your own mailbox, and refuses the files another user owns"];
+    for (const line of lines.slice(1, at)) {
+      const uid = line.startsWith(owner) && line.endsWith(owned) ? line.slice(owner.length, line.length - owned.length) : "";
+      if (line !== unwritable && line !== archive && !/^[0-9]{1,10}$/.test(uid)) return null;
+    }
+    return dir;
   }
 
   /**
