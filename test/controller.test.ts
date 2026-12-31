@@ -2412,22 +2412,27 @@ describe("/mailbox: the join line, wired by the extension", () => {
   });
 
   test("what a creation did is read back from the mailbox: made by another session meanwhile, made despite a failed run, or accepted and not there", async () => {
-    // Another session made the channel between the question and the creation: it is wired, and the purpose is said to be unused.
-    const raced = world();
-    const h1 = harness(raced.script);
-    await h1.controller.start("tui");
-    const j1 = john(true, "mine");
-    const asked = h1.controller.mailbox("pi +new", {
-      confirm: j1.ask.confirm,
-      input: async (title, placeholder) => {
-        raced.exists.add("new");
-        return j1.ask.input(title, placeholder);
-      },
-    });
-    expect((await asked).split("\n").slice(0, 2)).toEqual([
-      "agent-mail: +new exists already (another session may have made it meanwhile), so it was not created here, and your purpose for it was not used.",
-      "agent-mail: pi joined: dropped +old, +fleet, +new",
-    ]);
+    // Another session makes the channel while John gives its purpose: refusal stops all wiring.
+    for (const version of ["2.5.0", "2.6.0"]) {
+      const raced = world({ version });
+      const h1 = harness(raced.script);
+      await h1.controller.start("tui");
+      const j1 = john(true, "mine");
+      const asked = h1.controller.mailbox("pi !++new", {
+        confirm: j1.ask.confirm,
+        input: async (title, placeholder) => {
+          raced.exists.add("new");
+          return j1.ask.input(title, placeholder);
+        },
+      });
+      const text = await asked;
+      expect(text).toContain("agent-mail: channel create +new failed; the wiring stopped there.");
+      expect(text).toContain("the mailbox shows +new all the same: it exists now.");
+      expect(text).toContain(`next: ${AGAIN}; +new is wired then without a question.`);
+      expect(wiring(h1)).toEqual([]);
+      expect(raced.subs.has("old")).toBe(true);
+      expect(raced.subs.has("new")).toBe(false);
+    }
     // The run failed after the channel was made (its answer could not be printed): the notice says that it exists, and to run the line again.
     const late = world({ create: () => ({ result: said("agent-mail: the output failed\n", 3), made: true }) });
     const h2 = harness(late.script);

@@ -1816,10 +1816,6 @@ export class Controller {
         created.push(`agent-mail: created +${channel}, with the purpose: ${purpose}`);
         continue;
       }
-      if (!accepted && refusal.kind === "exists" && state === "there") {
-        created.push(`agent-mail: +${channel} exists already (another session may have made it meanwhile), so it was not created here, and your purpose for it was not used.`);
-        continue;
-      }
       const shows =
         state === "there"
           ? `the mailbox shows +${channel} all the same: it exists now.`
