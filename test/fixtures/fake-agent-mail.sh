@@ -19,6 +19,13 @@ noisy)
     awk 'BEGIN { for (i = 0; i < 200000; i++) printf "e" }' >&2
     exit 1
     ;;
+spaces)
+    # A traceback behind more white space than a run keeps of standard error.
+    awk 'BEGIN { for (i = 0; i < 3000; i++) printf " " }' >&2
+    echo "Traceback (most recent call last):" >&2
+    printf '%s\n' "$FAKE_JSON"
+    exit 0
+    ;;
 sleep) sleep 30 ;;
 flood)
     awk 'BEGIN { for (i = 0; i < 200000; i++) printf "x" }'
@@ -144,7 +151,7 @@ named)
         fi
         ;;
     "pending "*) full "$2" "$6" ;;
-    "doctor "*) printf '%s\n' "agent-mail doctor: 0 finding(s)" "mailbox /m: marked with .agent-mail-mailbox-v2" "paused: no" ;;
+    "doctor "*) printf '%s\n' "agent-mail doctor: 0 finding(s)" "mailbox ${FAKE_MBOX:-/m}: marked with .agent-mail-mailbox-v2" "paused: no" ;;
     "channel create")
         echo "$3" >>"$FAKE_CHANNELS"
         printf '%s\n' "$4" >>"$FAKE_LOG"

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -96,7 +96,7 @@ async function until(what: () => boolean, ms = 5_000) {
 
 const saved = { ...process.env };
 afterEach(() => {
-  for (const key of ["FAKE_MODE", "FAKE_JSON", "FAKE_MAIL", "FAKE_BODY", "FAKE_LOG", "FAKE_RING", "FAKE_NAMES", "FAKE_SUBS", "FAKE_CHANNELS", "FAKE_DIRS", "AGENT_MAIL_NAME"]) {
+  for (const key of ["FAKE_MODE", "FAKE_JSON", "FAKE_MAIL", "FAKE_BODY", "FAKE_LOG", "FAKE_RING", "FAKE_NAMES", "FAKE_SUBS", "FAKE_CHANNELS", "FAKE_DIRS", "FAKE_MBOX", "AGENT_MAIL_NAME"]) {
     if (saved[key] === undefined) delete process.env[key];
     else process.env[key] = saved[key];
   }
@@ -625,6 +625,8 @@ describe("/mailbox and a channel that does not exist, end to end", () => {
     process.env.FAKE_CHANNELS = join(dir, "channels");
     process.env.FAKE_LOG = join(dir, "log");
     process.env.FAKE_DIRS = join(dir, "dirs");
+    // The fake doctor names this directory, which exists, so that the extension can resolve it.
+    process.env.FAKE_MBOX = realpathSync(dir);
     writeFileSync(process.env.FAKE_CHANNELS, "");
     const f = fakePi();
     createAgentMailExtension({ bin: FAKE, env: process.env })(f.pi as any);
@@ -664,7 +666,8 @@ describe("/mailbox and a channel that does not exist, end to end", () => {
     // One argument, as typed: no shell read it, and agent-mail cannot take it for an option.
     expect(s.log()).toBe("--purpose=Treasury work; $(id) `id` --wake\n");
     // The question and the creation name the mailbox directory the session reads, as agent-mail's doctor gave it.
-    expect(s.dirs()).toBe("/m pending\n/m channel\n/m pending\n/m pending\n/m subscribe\n/m subscribe\n/m pending\n");
+    const real = realpathSync(s.dir);
+    expect(s.dirs()).toBe(["pending", "channel", "pending", "pending", "subscribe", "subscribe", "pending"].map((word) => `${real} ${word}\n`).join(""));
     expect(s.subs()).toBe("treasury-fleet\n");
     s.f.emit("session_shutdown", { reason: "quit" }, s.c.ctx);
     rmSync(s.dir, { recursive: true, force: true });

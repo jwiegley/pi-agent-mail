@@ -68,6 +68,7 @@ function harness(script: Script, config: Partial<Config> = {}, slot: ProcessSlot
     throw new Error("unexpected handover");
   };
   let own: (pid: number) => boolean | null = () => null;
+  let resolveOf: (dir: string) => string | null = (dir) => dir;
   let depCalls = 0;
   const count = <T>(value: T): T => {
     depCalls++;
@@ -98,6 +99,7 @@ function harness(script: Script, config: Partial<Config> = {}, slot: ProcessSlot
       };
     },
     startedByPi: async (pid) => own(pid),
+    resolveDir: (dir) => resolveOf(dir),
     now: () => now,
     setTimeout: (fn, ms) => {
       count(0);
@@ -163,6 +165,9 @@ function harness(script: Script, config: Partial<Config> = {}, slot: ProcessSlot
     },
     setOwn(value: (pid: number) => boolean | null) {
       own = value;
+    },
+    setResolve(value: (dir: string) => string | null) {
+      resolveOf = value;
     },
     setIdle(value: boolean) {
       idle = value;
@@ -2196,6 +2201,9 @@ describe("/mailbox: the join line, wired by the extension", () => {
       () => json(status({ agent_mail: "2.6.0", channels: [{ name: "there", unread: 3, wake: false, write: false, pinned: true, missing: true }] })),
       () => json(status({ agent_mail: "2.6.0", channels: [{ name: "there", unread: 0, wake: false, write: false, pinned: false, missing: true }] })),
       () => json({ v: 1, agent_mail: "2.6.0", name: "pi", error: "bad_setting", problem: "--channels is ['there']; the channel name 'there' is reserved", channels: [{ name: "there", unread: 0, wake: false, write: false, pinned: true, missing: false }] }, 1),
+      // A record, or an answer, with a key agent-mail does not write.
+      () => json(status({ agent_mail: "2.6.0", channels: [{ name: "there", unread: 0, wake: false, write: false, pinned: true, missing: true, error: "internal_error" }] })),
+      () => json({ ...status({ agent_mail: "2.6.0", channels: [{ name: "there", unread: 0, wake: false, write: false, pinned: true, missing: true }] }), note: "internal_error" }),
       // A plain answer that calls the channel missing, from a run that was killed or failed.
       () => ({ ...json(status({ agent_mail: "2.6.0", channels: [{ name: "there", unread: 0, wake: false, write: false, pinned: true, missing: true }] })), code: null, signal: "SIGTERM" }),
       () => json(status({ agent_mail: "2.6.0", channels: [{ name: "there", unread: 0, wake: false, write: false, pinned: true, missing: true }] }), 3),
@@ -2632,6 +2640,71 @@ describe("/mailbox: the join line, wired by the extension", () => {
     ]);
     expect(creations(h).map((args) => args[2])).toEqual(["one"]);
     expect(wiring(h)).toEqual([]);
+  });
+
+  test("the directory is named to agent-mail by its real, absolute path, and a working directory that changes during a dialog stops the line", async () => {
+    // agent-mail's settings say `dir: "."`: what that means depends on this Pi's working directory.
+    let cwd = "/one";
+    const session = () => {
+      const h = harness(world({ doctor: () => DOCTOR_TEXT(".") }).script);
+      h.setResolve((dir) => (dir === "." ? cwd : dir));
+      return h;
+    };
+    const steady = session();
+    await steady.controller.start("tui");
+    expect((await steady.controller.mailbox("pi ++new", john(true, "p").ask)).split("\n")[0]).toBe("agent-mail: created +new, with the purpose: p");
+    expect(new Set(dirs(steady))).toEqual(new Set(["/one"]));
+    const moving = session();
+    await moving.controller.start("tui");
+    const j = john(true, "p");
+    const lines = (
+      await moving.controller.mailbox("pi ++new", {
+        confirm: j.ask.confirm,
+        input: async (title, placeholder) => {
+          cwd = "/two";
+          return j.ask.input(title, placeholder);
+        },
+      })
+    ).split("\n");
+    cwd = "/one";
+    expect(lines[0]).toContain("agent-mail: +new was not created, though you confirmed it: the mailbox directory this session reads is not the one it read when the line was typed");
+    expect(moving.runs.some((args) => ["channel", "subscribe", "unsubscribe"].includes(unpinned(args)[0] as string))).toBe(false);
+    // A directory that cannot be resolved establishes none.
+    const lost = harness(world().script);
+    lost.setResolve(() => null);
+    await lost.controller.start("tui");
+    const none = john();
+    expect((await lost.controller.mailbox("pi ++new", none.ask)).split("\n")[0]).toContain("the mailbox directory this session reads could not be established");
+    expect(none.dialogs).toEqual([]);
+  });
+
+  test("the first answer that names an agent-mail before 2.5 ends the asking: no second channel is asked about", async () => {
+    const old = (channel: string) => json(status({ agent_mail: "2.4.1", channels: [{ name: channel, unread: 0, wake: false, write: false, pinned: true, missing: true }] }));
+    const h = harness(world({ probe: old }).script);
+    await h.controller.start("tui");
+    const j = john();
+    const lines = (await h.controller.mailbox("pi +one +two +three", j.ask)).split("\n");
+    expect(h.runs.filter((args) => args.includes("--channel")).length).toBe(1);
+    expect(lines[0]).toBe("agent-mail: whether +one exists could not be established: agent-mail gave no usable answer when it was asked. You were asked nothing.");
+    expect(j.dialogs).toEqual([]);
+    expect(wiring(h)).toEqual([]);
+  });
+
+  test("a refresh that answers beside a traceback on standard error counts as failed: no subscription is changed", async () => {
+    let armed = false;
+    const w = world({ extra: ["a"] });
+    const script: Script = (args) => {
+      const answer = w.script(args);
+      return armed && unpinned(args).join(" ") === "pending pi --format json" ? { ...(answer as RunResult), stderr: `${" ".repeat(10)}Traceback (most recent call last):\nKeyError: 'x'\n` } : answer;
+    };
+    const h = harness(script);
+    await h.controller.start("tui");
+    armed = true;
+    const j = john();
+    const lines = (await h.controller.mailbox("pi +a", j.ask)).split("\n");
+    expect(lines[0]).toContain("agent-mail: /mailbox did not wire this line: agent-mail gave no usable answer when it was asked for this session's subscriptions");
+    expect(wiring(h)).toEqual([]);
+    expect(j.dialogs).toEqual([]);
   });
 
   test("a doctor report is read by its structure: a line that looks like a mailbox line anywhere else establishes no directory", async () => {

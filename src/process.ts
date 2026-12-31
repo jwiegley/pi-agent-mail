@@ -128,6 +128,7 @@ export function runAgentMail(bin: string, args: readonly string[], opts: RunOpti
     const chunks: Buffer[] = [];
     const errors: Buffer[] = [];
     let errorSize = 0;
+    let errorMore = false;
     let size = 0;
     let truncated = false;
     let timedOut = false;
@@ -144,7 +145,7 @@ export function runAgentMail(bin: string, args: readonly string[], opts: RunOpti
       settled = true;
       clearTimeout(timer);
       opts.signal?.removeEventListener("abort", onAbort);
-      const stderr = Buffer.concat(errors).toString("utf8");
+      const stderr = Buffer.concat(errors).toString("utf8") + (errorMore ? "\n[more was written to standard error]" : "");
       resolve({ code, signal, stdout: Buffer.concat(chunks).toString("utf8"), stderr, timedOut, truncated, aborted, spawnError });
     };
     opts.signal?.addEventListener("abort", onAbort, { once: true });
@@ -168,6 +169,8 @@ export function runAgentMail(bin: string, args: readonly string[], opts: RunOpti
     });
     // Read to the end, so that a talkative child never blocks on a full pipe; keep only the start.
     child.stderr?.on("data", (chunk: Buffer) => {
+      // More than is kept is marked at the end, so that what was written never reads as nothing.
+      if (chunk.length > RUN_MAX_STDERR - errorSize) errorMore = true;
       if (errorSize >= RUN_MAX_STDERR) return;
       const kept = chunk.subarray(0, RUN_MAX_STDERR - errorSize);
       errors.push(kept);

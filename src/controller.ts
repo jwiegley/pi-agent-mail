@@ -23,6 +23,7 @@ import {
   parseRingLine,
   parseStatus,
   parseTaken,
+  plainStatus,
   refusesChannelName,
   signalName,
   versionAtLeast,
@@ -80,6 +81,11 @@ export interface Deps {
   startDoorbell(onLine: (line: string) => void, onExit: (code: number | null, signal: string | null) => void, hold: boolean): DoorbellHandle;
   /** Whether process PID is this Pi or one it started, through any number of parents; null when that cannot be told. */
   startedByPi(pid: number): Promise<boolean | null>;
+  /**
+   * The real, absolute path of the directory DIR as this Pi process sees it now (a relative one
+   * from its working directory, symlinks followed); null when it cannot be resolved.
+   */
+  resolveDir(dir: string): string | null;
   now(): number;
   setTimeout(fn: () => void, ms: number): unknown;
   clearTimeout(handle: unknown): void;
@@ -682,7 +688,8 @@ export class Controller {
     const result = await this.deps.run(["pending", this.name as string, "--format", "json"]);
     if (this.stopped) return;
     const parsed = result.spawnError || result.timedOut || result.truncated ? null : parseStatus(result.stdout);
-    if (parsed?.kind === "ok" && result.code === 0 && parsed.status.name === this.name) {
+    // agent-mail answers on standard output alone: an answer beside anything on standard error is no clean one.
+    if (parsed?.kind === "ok" && result.code === 0 && result.signal === null && result.stderr.trim() === "" && parsed.status.name === this.name) {
       this.status = parsed.status;
       this.stale = false;
       this.lastFailure = null;
@@ -1521,7 +1528,7 @@ export class Controller {
    * session a directory of its own, and `channel create` takes no session name, so /mailbox
    * hands this directory to agent-mail itself, as --dir=DIRECTORY, with every creation and with
    * every step of a line that needed one. It is one argument, through no shell, and no notice
-   * shows it.
+   * shows it. It is resolved to its real, absolute path here (see Deps.resolveDir).
    */
   private async mailboxDir(name: string): Promise<string | null> {
     let result: RunResult;
@@ -1535,7 +1542,7 @@ export class Controller {
       const plain = await this.deps.run(["pending", name, "--format", "json"]);
       if (plain.spawnError || plain.timedOut || plain.truncated || plain.aborted || plain.stderr.trim() !== "" || plain.code !== 0 || plain.signal !== null) return null;
       const parsed = parseStatus(plain.stdout);
-      if (parsed.kind !== "ok" || parsed.status.name !== name || !versionAtLeast(parsed.status.agentMail, 2, 5)) return null;
+      if (parsed.kind !== "ok" || parsed.status.name !== name || !versionAtLeast(parsed.status.agentMail, 2, 5) || !plainStatus(plain.stdout)) return null;
       result = await this.deps.run(["doctor", name]);
     } catch (error) {
       this.fail(error);
@@ -1571,7 +1578,15 @@ export class Controller {
       const uid = line.startsWith(owner) && line.endsWith(owned) ? line.slice(owner.length, line.length - owned.length) : "";
       if (line !== unwritable && line !== archive && !/^[0-9]{1,10}$/.test(uid)) return null;
     }
-    return dir;
+    // The directory is named to agent-mail by its real, absolute path, so that neither a
+    // relative path (this Pi's working directory can change) nor a symlink can come to mean
+    // another directory between the question and the creation; a later look compares real paths.
+    try {
+      return this.deps.resolveDir(dir);
+    } catch (error) {
+      this.fail(error);
+      return null;
+    }
   }
 
   /**
@@ -1596,7 +1611,7 @@ export class Controller {
       if (parsed.kind === "ok") {
         if (result.code !== 0 || result.signal !== null || parsed.status.name !== name) return "unknown";
         // Only an agent-mail of 2.5 or later is asked: an answer that names an older one is not this program's.
-        if (!versionAtLeast(parsed.status.agentMail, 2, 5)) return "unknown";
+        if (!versionAtLeast(parsed.status.agentMail, 2, 5) || !plainStatus(result.stdout)) return "unknown";
         const found = parsed.status.channels.find((one) => one.name === channel);
         // The channel was pinned for this run, so the answer lists it as pinned; and agent-mail
         // counts nothing in a channel that is missing. An answer that says otherwise contradicts itself.
@@ -1678,8 +1693,10 @@ export class Controller {
     for (const channel of asked) {
       const state = await this.channelState([], name, channel);
       if (this.stopped) return "agent-mail: stopped";
-      if (state === "unknown") unsettled.push(channel);
-      else if (state !== "there") candidates.push(channel);
+      // The first unclear answer ends the asking: no further channel is asked about (the
+      // answer may be an older agent-mail's, whose every such question would publish a pin).
+      if (state === "unknown") return unsettledNotice([channel]);
+      if (state !== "there") candidates.push(channel);
     }
     if (unsettled.length > 0) return unsettledNotice(unsettled);
     // Every channel exists: no directory is needed, and the line is wired as it always was.
@@ -1706,7 +1723,7 @@ export class Controller {
     for (const channel of candidates) {
       const state = await this.channelState(pin, name, channel);
       if (this.stopped) return "agent-mail: stopped";
-      if (state === "unknown") unsettled.push(channel);
+      if (state === "unknown") return unsettledNotice([channel]);
       // A name agent-mail will not take is asked about as a missing channel is: its creation
       // then fails with agent-mail's own reason, before any subscription is touched.
       if (state === "refused") unnameable.add(channel);

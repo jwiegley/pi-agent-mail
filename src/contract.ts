@@ -605,6 +605,26 @@ export function refusesChannelName(text: string, name: string, channel: string):
   }
 }
 
+const STATUS_KEYS = "agent_mail broadcast channels default_channel direct host last_delivery name paused ring v write_targets";
+const CHANNEL_KEYS = "missing name pinned unread wake write";
+
+/**
+ * True when TEXT is a status of agent-mail 2.5 or 2.6 to the letter: the keys it writes and no
+ * other, in the answer and in each channel's record. /mailbox takes an answer about a channel,
+ * or about the session's mailbox, only from such a text: one with a key more says something
+ * this extension does not understand.
+ */
+export function plainStatus(text: string): boolean {
+  try {
+    const value = decode(text);
+    const keys = (object: Record<string, unknown>) => Object.keys(object).sort().join(" ");
+    return keys(value) === STATUS_KEYS && Array.isArray(value.channels) && value.channels.every((one) => isObject(one) && keys(one) === CHANNEL_KEYS);
+  } catch (error) {
+    if (error instanceof Refused) return false;
+    throw error;
+  }
+}
+
 /** True when VERSION (agent-mail's "2.6.0") is at least MAJOR.MINOR. */
 export function versionAtLeast(version: string, major: number, minor: number): boolean {
   const match = /^(\d{1,4})\.(\d{1,4})\.\d{1,4}$/.exec(version);

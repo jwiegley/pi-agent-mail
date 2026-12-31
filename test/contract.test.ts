@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { errnoCode, errorKind, errorWords, isMailName, parseHandoverHead, parseRefusal, parseRingLine, parseStatus, parseTaken, safeProblem, signalName, versionAtLeast } from "../src/contract.ts";
+import { errnoCode, errorKind, errorWords, isMailName, parseHandoverHead, parseRefusal, parseRingLine, parseStatus, parseTaken, plainStatus, safeProblem, signalName, versionAtLeast } from "../src/contract.ts";
 
 const SUCCESS = {
   v: 1,
@@ -435,6 +435,18 @@ describe("an answer that names a key twice", () => {
     // The same key in two objects, and text that only looks like a key, are no repetition.
     expect(parseStatus(line({ ...SUCCESS, channels: [SUCCESS.channels[0], { ...SUCCESS.channels[0], name: "other" }] })).kind).toBe("ok");
     expect(parseStatus('{"v": 1, "agent_mail": "2.6.0", "name": null, "error": "no_identity", "problem": "\\"error\\": \\"x\\", {\\"error\\": 1}"}').kind).toBe("error");
+  });
+});
+
+describe("plainStatus", () => {
+  test("is a status to the letter: the keys agent-mail writes and no other, in the answer and in each channel's record", () => {
+    expect(plainStatus(line({ ...SUCCESS }))).toBe(true);
+    expect(plainStatus(line({ ...SUCCESS, note: "x" }))).toBe(false);
+    expect(plainStatus(line({ ...SUCCESS, channels: [{ ...SUCCESS.channels[0], error: "internal_error" }] }))).toBe(false);
+    const { host: _host, ...less } = SUCCESS;
+    expect(plainStatus(line(less))).toBe(false);
+    expect(plainStatus(line(FAILURE))).toBe(false);
+    expect(plainStatus("not JSON")).toBe(false);
   });
 });
 

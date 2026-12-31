@@ -81,7 +81,12 @@ describe("runAgentMail", () => {
     const result = await runAgentMail(FAKE, [], { env: env("noisy") });
     expect(result.code).toBe(1);
     expect(result.truncated).toBe(false);
-    expect(result.stderr).toBe("e".repeat(RUN_MAX_STDERR));
+    expect(result.stderr.startsWith("e".repeat(RUN_MAX_STDERR))).toBe(true);
+    expect(result.stderr.length).toBeLessThan(RUN_MAX_STDERR + 80);
+    // What was written beyond the part that is kept never reads as nothing: a traceback behind 3000 spaces.
+    const hidden = await runAgentMail(FAKE, [], { env: env("spaces", { FAKE_JSON: '{"v":1}' }) });
+    expect(hidden.code).toBe(0);
+    expect(hidden.stderr.trim()).not.toBe("");
   });
 
   test("times out", async () => {

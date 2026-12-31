@@ -7,6 +7,9 @@
 // that loses mail, and keeps a status light of the subscribed channels and
 // what waits in each. With an older agent-mail it only rings.
 
+import { realpathSync } from "node:fs";
+import { resolve } from "node:path";
+
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 import { type Asker, type Config, Controller, type Deps, parseJoinLine, type ProcessSlot } from "./controller.ts";
@@ -241,6 +244,13 @@ export function createAgentMailExtension(options: AgentMailOptions = {}): (pi: E
         handover: (args) => handoverAgentMail(bin, args, { env: environment(), signal: aborter.signal }),
         startDoorbell: (onLine, onExit, hold) => startDoorbell(bin, process.pid, onLine, onExit, { env: environment(), hold }),
         startedByPi: (pid) => startedBy(pid, process.pid),
+        resolveDir: (dir) => {
+          try {
+            return realpathSync(resolve(dir));
+          } catch {
+            return null;
+          }
+        },
         // Monotonic, so a clock step never stretches the cooldown; the hand-over between
         // runtimes stays inside this process, where it is comparable.
         now: () => performance.now(),
