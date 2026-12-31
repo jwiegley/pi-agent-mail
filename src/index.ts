@@ -7,7 +7,7 @@
 // that loses mail, and keeps a status light of the subscribed channels and
 // what waits in each. With an older agent-mail it only rings.
 
-import { realpathSync } from "node:fs";
+import { lstatSync, readlinkSync } from "node:fs";
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
@@ -15,6 +15,43 @@ import { type Asker, type Config, Controller, type Deps, parseJoinLine, type Pro
 import { handoverAgentMail, runAgentMail, sessionEnvironment, startDoorbell, startedBy } from "./process.ts";
 import { deliveryLine, type Theme } from "./render.ts";
 import { guardBash } from "./tools.ts";
+
+/** Resolve a POSIX mailbox path as agent-mail does for its state and reader locks. */
+function resolveMailboxDir(dir: string): string | null {
+  // Python's os.path.realpath expands symlinks but preserves the spelling of ordinary path
+  // components. Native realpath on macOS can change that spelling and thus the mailbox's key.
+  try {
+    const absolute = dir.startsWith("/") ? dir : `${process.cwd()}/${dir}`;
+    // A replacement character can stand for a filename byte lost in UTF-8 decoding.
+    if (absolute.includes("\uFFFD")) return null;
+    const todo = absolute.split("/").reverse();
+    const resolved: string[] = [];
+    let links = 0;
+    while (todo.length > 0) {
+      const component = todo.pop();
+      if (!component || component === ".") continue;
+      if (component === "..") {
+        resolved.pop();
+        continue;
+      }
+      const path = `/${[...resolved, component].join("/")}`;
+      const entry = lstatSync(path);
+      if (entry.isSymbolicLink()) {
+        if (++links > 40) return null;
+        const target = readlinkSync(path);
+        if (target.includes("\uFFFD")) return null;
+        if (target.startsWith("/")) resolved.length = 0;
+        todo.push(...target.split("/").reverse());
+      } else {
+        if (!entry.isDirectory()) return null;
+        resolved.push(component);
+      }
+    }
+    return `/${resolved.join("/")}`;
+  } catch {
+    return null;
+  }
+}
 
 export interface AgentMailOptions {
   /** The agent-mail executable; default `agent-mail` on PATH. */
@@ -243,14 +280,7 @@ export function createAgentMailExtension(options: AgentMailOptions = {}): (pi: E
         handover: (args) => handoverAgentMail(bin, args, { env: environment(), signal: aborter.signal }),
         startDoorbell: (onLine, onExit, hold) => startDoorbell(bin, process.pid, onLine, onExit, { env: environment(), hold }),
         startedByPi: (pid) => startedBy(pid, process.pid),
-        resolveDir: (dir) => {
-          try {
-            // Keep `link/..` intact: the filesystem follows the link before moving to its parent.
-            return realpathSync.native(dir);
-          } catch {
-            return null;
-          }
-        },
+        resolveDir: resolveMailboxDir,
         // Monotonic, so a clock step never stretches the cooldown; the hand-over between
         // runtimes stays inside this process, where it is comparable.
         now: () => performance.now(),

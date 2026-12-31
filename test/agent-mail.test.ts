@@ -700,19 +700,22 @@ describe.skipIf(!ASKS)("/mailbox creates a channel, for real", () => {
     expect(readdirSync(mailbox).filter((entry) => entry.startsWith("+")).sort()).toEqual(["+fleet", "+made-here", "+standing"]);
   }, 60_000);
 
-  test("a relative path follows a symlink before resolving its parent, for creation and wiring", async () => {
+  test("a relative path follows a symlink before resolving its parent, preserving the mailbox's state key", async () => {
     const actual = join(root, "symlink-target");
+    const otherSpelling = join(root, "SYMLINK-TARGET");
     const lexical = join(root, "symlink-origin");
-    const child = join(actual, "child");
-    for (const directory of [child, lexical, join(root, "home"), join(root, "tmp")]) mkdirSync(directory, { recursive: true });
-    symlinkSync(child, join(lexical, "link"), "dir");
+    for (const directory of [join(actual, "child"), lexical, join(root, "home"), join(root, "tmp")]) mkdirSync(directory, { recursive: true });
+    // On a case-insensitive filesystem the same directory has a different state key at this spelling.
+    // Exercise that distinction where supported; still test link/.. on a case-sensitive filesystem.
+    const target = existsSync(otherSpelling) ? otherSpelling : actual;
+    symlinkSync(join(target, "child"), join(lexical, "link"), "dir");
     // `join` would collapse `..` before the filesystem could follow the link.
     const relative = `${relativePath(process.cwd(), lexical)}/link/..`;
     const config = join(root, "tmp", "symlink.json");
     writeFileSync(config, JSON.stringify({ dir: relative }));
     const env: NodeJS.ProcessEnv = { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: join(root, "home"), TMPDIR: join(root, "tmp"), AGENT_MAIL_CONFIG: config, AGENT_MAIL_NAME: "symlink" };
     const run = (mailbox: string, ...args: string[]) => execFileSync(PROGRAM as string, [`--dir=${mailbox}`, ...args], { env, encoding: "utf8" });
-    for (const mailbox of [actual, lexical]) {
+    for (const mailbox of [target, lexical]) {
       run(mailbox, "init");
       run(mailbox, "channel", "create", "fleet", "--purpose", "the default channel");
       run(mailbox, "channel", "create", "old", "--purpose", "a channel to drop");
@@ -727,8 +730,13 @@ describe.skipIf(!ASKS)("/mailbox creates a channel, for real", () => {
     ]);
     expect(existsSync(join(actual, "+made-here"))).toBe(true);
     expect(snapshot(lexical)).toEqual(unrelated);
-    const answer = parseStatus(run(actual, "pending", "symlink", "--format", "json"));
+    // Use the settings path, not the spelling that Pi chose: this is the state the session reads.
+    const answer = parseStatus(execFileSync(PROGRAM as string, ["pending", "symlink", "--format", "json"], { env, encoding: "utf8" }));
     expect(answer.kind === "ok" && answer.status.channels.map(({ name }) => name).sort()).toEqual(["fleet", "made-here"]);
+    if (target !== actual) {
+      const other = parseStatus(run(actual, "pending", "symlink", "--format", "json"));
+      expect(other.kind === "ok" && other.status.channels).toEqual([]);
+    }
   }, 60_000);
 
   test("settings that change while a dialog is open: nothing is created, in the old mailbox or in the new one", async () => {
