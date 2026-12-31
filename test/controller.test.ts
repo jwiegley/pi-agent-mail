@@ -1846,6 +1846,26 @@ describe("/mailbox: the join line, wired by the extension", () => {
     `next: run the same /mailbox line again to be asked again, or leave +${channel} out of the line. ${BY_HAND(channel)}`,
   ];
 
+  test("all channels are checked in the mailbox established for creation, not only the initial candidates", async () => {
+    for (const version of ["2.5.0", "2.6.0"]) {
+      const w = world({ version, extra: ["a"] });
+      let moved = false;
+      const h = harness((args) => {
+        // Settings moved after the first existence questions: +a is absent in the chosen mailbox.
+        if (args[0] === "doctor" && !moved) { w.exists.delete("a"); moved = true; }
+        return w.script(args);
+      });
+      await h.controller.start("tui");
+      const j = john(true, "purpose a", true, "purpose b");
+      const lines = (await h.controller.mailbox("pi +a +b", j.ask)).split("\n");
+      expect(j.dialogs).toEqual([CONFIRM("a"), PURPOSE("a"), CONFIRM("b"), PURPOSE("b")]);
+      expect(creations(h).map((args) => args[2])).toEqual(["a", "b"]);
+      expect(w.exists.has("a") && w.exists.has("b")).toBe(true);
+      expect(lines.slice(0, 2)).toEqual(["agent-mail: created +a, with the purpose: purpose a", "agent-mail: created +b, with the purpose: purpose b"]);
+      expect(wiring(h).some((step) => step.startsWith("subscribe pi a"))).toBe(true);
+    }
+  });
+
   test("a channel that does not exist is created once John confirmed it and gave its purpose, and then wired as the line asks", async () => {
     for (const version of ["2.5.0", "2.6.0"]) {
       const w = world({ version });
@@ -1863,8 +1883,8 @@ describe("/mailbox: the join line, wired by the extension", () => {
       // The mailbox directory was asked for once a channel proved missing, after the dialogs, after the creation and after the wiring,
       // and was named to agent-mail with the creation and with every step of the line.
       expect(h.runs.filter((args) => args[0] === "doctor")).toEqual([["doctor", "pi"], ["doctor", "pi"], ["doctor", "pi"], ["doctor", "pi"]]);
-      // The first question about the channel is asked of the mailbox the session reads by its settings, the second of that directory.
-      expect(h.runs.filter((args) => args.includes("--channel")).map((args) => args[0])).toEqual(["pending", "--dir=/m", "--dir=/m"]);
+      // The missing channel is asked about in settings, then all line channels in the selected directory, then creation is read back.
+      expect(h.runs.filter((args) => args.includes("--channel")).map((args) => args[0])).toEqual(["pending", "--dir=/m", "--dir=/m", "--dir=/m"]);
       expect(new Set(dirs(h))).toEqual(new Set(["/m"]));
       expect(order.map((run) => run.replace(/^(\w+) pi /, "$1 "))).toEqual(["channel create treasury-fleet", "unsubscribe old", "subscribe fleet", "subscribe treasury-fleet"]);
       expect(lines.slice(0, 2)).toEqual([
@@ -2236,7 +2256,7 @@ describe("/mailbox: the join line, wired by the extension", () => {
     }
     // The mailbox says by its settings that the channel is missing, and then gives no usable answer for the directory itself: John is not asked either.
     let probes = 0;
-    const second = world({ probe: () => (++probes === 1 ? undefined : { ...ok(""), code: null, timedOut: true }) });
+    const second = world({ probe: (channel) => (channel !== "new" || ++probes === 1 ? undefined : { ...ok(""), code: null, timedOut: true }) });
     const h = harness(second.script);
     await h.controller.start("tui");
     const j = john();
@@ -2564,11 +2584,11 @@ describe("/mailbox: the join line, wired by the extension", () => {
       expect(wiring(h)).toEqual([]);
       expect(lines.join("\n")).not.toContain("secret-text");
     }
-    // With a fresh reading the subscribed channels are not asked about again.
+    // Existing subscriptions need no initial question; after selecting a mailbox every line channel is checked there.
     const fresh = harness(world().script);
     await fresh.controller.start("tui");
     await fresh.controller.mailbox("pi +old ++new", john(false).ask);
-    expect(fresh.runs.filter((args) => args.includes("--channel")).map((args) => args[args.indexOf("--channel") + 1])).toEqual(["new", "new"]);
+    expect(fresh.runs.filter((args) => args.includes("--channel")).map((args) => args[args.indexOf("--channel") + 1])).toEqual(["new", "fleet", "old", "new"]);
   });
 
   test("an answer in JSON that names a key twice is no answer: John is not asked, and nothing is created", async () => {

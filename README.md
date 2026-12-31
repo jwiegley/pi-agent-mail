@@ -83,8 +83,8 @@ a channel proves missing, the command takes the session's directory from the mai
 `agent-mail doctor NAME` (which writes nothing), resolves it to its real, absolute path, and hands
 it to agent-mail itself as one `--dir=DIRECTORY` argument. It follows symlinks before interpreting
 subsequent `..` components and preserves path spelling, just as agent-mail does for its state and
-reader locks. The command names that path with the question asked
-once more of that directory, with every creation, and with every subscribe and unsubscribe of that
+reader locks. Before any dialog, the command checks every channel on the line in that directory,
+including ones the earlier mailbox showed as present. It names that path with every creation, and with every subscribe and unsubscribe of that
 line, whose result is read back from the same directory. No notice shows the directory. It is
 established again once the dialogs are answered, which can take as long as John likes, and after
 the creations: if the session reads another mailbox by then, nothing more is created or wired. If

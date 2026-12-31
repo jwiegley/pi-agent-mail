@@ -1716,10 +1716,11 @@ export class Controller {
       );
     }
     const pin = [`--dir=${dir}`];
-    // Asked once more, of that directory: what John is asked about is what the creation will find.
+    // The settings may have changed before this directory was established. Check every
+    // channel of the line here, even those the earlier mailbox showed as present.
     const missing: string[] = [];
     const unnameable = new Set<string>();
-    for (const channel of candidates) {
+    for (const channel of channels) {
       const state = await this.channelState(pin, name, channel);
       if (this.stopped) return "agent-mail: stopped";
       if (state === "unknown") return unsettledNotice(channel);
