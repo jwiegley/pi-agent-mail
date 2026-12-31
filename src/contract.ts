@@ -394,22 +394,29 @@ export function parseStatus(text: string, { strict = false } = {}): StatusResult
       if (!(key in value)) refuse(`${key} is missing`);
     }
     if (strict) requireKeys(value, ["v", "agent_mail", ...SUCCESS_KEYS], "the status");
-    return {
-      kind: "ok",
-      status: {
-        agentMail: value.agent_mail as string,
-        name: mailName(value.name, "name"),
-        host: host(value.host),
-        paused: flag(value.paused, "paused"),
-        direct: count(value.direct, "direct"),
-        broadcast: count(value.broadcast, "broadcast"),
-        channels: channels(value.channels, strict),
-        writeTargets: names(value.write_targets, "write_targets"),
-        defaultChannel: mailName(value.default_channel, "default_channel"),
-        ring: ring(value.ring, strict),
-        lastDelivery: lastDelivery(value.last_delivery, strict),
-      },
+    const status: MailStatus = {
+      agentMail: value.agent_mail as string,
+      name: mailName(value.name, "name"),
+      host: host(value.host),
+      paused: flag(value.paused, "paused"),
+      direct: count(value.direct, "direct"),
+      broadcast: count(value.broadcast, "broadcast"),
+      channels: channels(value.channels, strict),
+      writeTargets: names(value.write_targets, "write_targets"),
+      defaultChannel: mailName(value.default_channel, "default_channel"),
+      ring: ring(value.ring, strict),
+      lastDelivery: lastDelivery(value.last_delivery, strict),
     };
+    if (strict) {
+      // pending reports the ring and the counts from the same scan. A channel lost between
+      // the scan and the channel check can be listed as missing while its posts still ring.
+      const wakePosts = status.channels.reduce((sum, channel) => sum + (channel.wake ? channel.unread : 0), 0);
+      const rings = status.direct > 0 || wakePosts > 0;
+      if (status.ring === null ? rings : !rings || status.ring.direct !== status.direct || status.ring.channel !== wakePosts) {
+        refuse("the ring disagrees with the unread counts");
+      }
+    }
+    return { kind: "ok", status };
   } catch (error) {
     if (error instanceof Refused) return { kind: "invalid", reason: error.message };
     throw error;

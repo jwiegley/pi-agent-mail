@@ -458,7 +458,7 @@ describe("the extension as the reader, end to end against a fake agent-mail 2.6"
   test("a ring while idle: the extension reads the mail, sends it as a turn, and agent-mail commits it once", async () => {
     const b = box();
     b.arrive();
-    b.set({ ...STATUS26, direct: 1, ring: STATUS.ring }, true);
+    b.set({ ...STATUS26, direct: 1, ring: { ...STATUS.ring, channel: 0 } }, true);
     const f = fakePi();
     createAgentMailExtension({ bin: FAKE, env: process.env })(f.pi as any);
     const c = fakeCtx("rpc");
@@ -513,7 +513,7 @@ describe("the extension as the reader, end to end against a fake agent-mail 2.6"
   test("a turn that is aborted before it starts puts the mail back", async () => {
     const b = box();
     b.arrive();
-    b.set({ ...STATUS26, direct: 1 });
+    b.set({ ...STATUS26, direct: 1, ring: { ...STATUS.ring, channel: 0 } });
     const f = fakePi();
     createAgentMailExtension({ bin: FAKE, env: process.env })(f.pi as any);
     const c = fakeCtx("rpc");

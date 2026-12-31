@@ -81,8 +81,9 @@ The channel is made, and the line wired, in the mailbox the session reads, and n
 mailbox, while agent-mail's settings can give one session a mailbox directory of its own. So once
 a channel proves missing, the command takes the session's directory from the mailbox line of
 `agent-mail doctor NAME` (which writes nothing), resolves it to its real, absolute path, and hands
-it to agent-mail itself as one `--dir=DIRECTORY` argument. The filesystem follows symlinks before
-interpreting subsequent `..` components. The command names that path with the question asked
+it to agent-mail itself as one `--dir=DIRECTORY` argument. It follows symlinks before interpreting
+subsequent `..` components and preserves path spelling, just as agent-mail does for its state and
+reader locks. The command names that path with the question asked
 once more of that directory, with every creation, and with every subscribe and unsubscribe of that
 line, whose result is read back from the same directory. No notice shows the directory. It is
 established again once the dialogs are answered, which can take as long as John likes, and after
@@ -103,8 +104,9 @@ a line that looks like one anywhere), nothing on standard error, and an ending a
 wrote nothing to standard error, names an agent-mail of 2.5 or later and ended as such an answer
 ends, and agent-mail's refusal of a name only from a run that ended as its refusals end. An answer in
 JSON that names a key twice is no answer, nor is one that contradicts itself: a missing channel
-with unread posts, an asked channel that is not listed as pinned, a refusal with more than a
-refusal's five keys, a status or a channel record with a key agent-mail does not write. The first
+with unread posts, a ring at odds with the direct or wake-channel counts, an asked channel that
+is not listed as pinned, a refusal with more than a refusal's five keys, a status or a channel
+record with a key agent-mail does not write. The first
 unclear answer ends the asking: no further channel is asked about. Initial, recovery, and pinned
 subscription reads require the same plain status. A read beside anything on standard error counts
 as failed, and standard error cut for its length never reads as empty. If the first read fails,

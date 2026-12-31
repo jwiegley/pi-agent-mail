@@ -447,6 +447,12 @@ describe("parseStatus in strict mode", () => {
     expect(read(withChange((s) => (s.note = "x")))).toBe("invalid");
     expect(read(withChange((s) => (s.channels[0].error = "internal_error")))).toBe("invalid");
     expect(read(withChange((s) => (s.channels[0].missing = true)))).toBe("invalid");
+    expect(read(withChange((s) => {
+      s.channels[0].missing = true;
+      s.channels[0].unread = 0;
+    }))).toBe("invalid");
+    expect(read(withChange((s) => (s.ring = null)))).toBe("invalid");
+    expect(read(withChange((s) => (s.ring.direct = 0)))).toBe("invalid");
     expect(read(withChange((s) => (s.ring.error = "internal_error")))).toBe("invalid");
     expect(read(withChange((s) => (s.last_delivery.error = "internal_error")))).toBe("invalid");
     expect(read(withChange((s) => delete s.host))).toBe("invalid");
