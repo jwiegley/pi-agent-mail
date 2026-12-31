@@ -92,13 +92,18 @@ reads another mailbox now. When the directory cannot be established, or when age
 plain answer to whether a channel exists (a timeout, an internal error, any refusal but its exact
 refusal of that channel's name for that session), the line stops before John is asked anything and
 before any subscription is changed: a failed question is never read as a missing channel. The
-directory counts only from a doctor report read by its structure: doctor's own first line, then
+directory counts only beside a fresh, plain `pending` answer for the session from an agent-mail of
+2.5 or later (agent-mail gives one only when the directory its settings name is a mailbox it can
+read, which is when doctor prints a mailbox line of its own rather than quoting a name), asked
+again before every creation, and only from a doctor report read by its structure: doctor's own first line, then
 the mailbox line at once or after doctor's own findings about that same directory in their exact
 words, exactly one such line, its ending on no other line (a name with a line break in it can put
 a line that looks like one anywhere), nothing on standard error, and an ending as doctor ends. An answer about a channel counts only from a run that
 wrote nothing to standard error, names an agent-mail of 2.5 or later and ended as such an answer
 ends, and agent-mail's refusal of a name only from a run that ended as its refusals end. An answer in
-JSON that names a key twice is no answer. When the refresh at the start of the line fails, neither
+JSON that names a key twice is no answer, nor is one that contradicts itself: a missing channel
+with unread posts, an asked channel that is not listed as pinned, a refusal with more than a
+refusal's five keys. When the refresh at the start of the line fails, neither
 the subscriptions nor agent-mail's version is known, so a Pi with dialogs asks agent-mail and John
 nothing more and changes no subscription. Before
 agent-mail 2.6, a line that created a channel is never handed to the agent's own server, which

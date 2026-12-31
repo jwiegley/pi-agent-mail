@@ -1526,6 +1526,16 @@ export class Controller {
   private async mailboxDir(name: string): Promise<string | null> {
     let result: RunResult;
     try {
+      // doctor's report is text, and a directory that is missing, unreadable or no mailbox is
+      // quoted in it, line breaks and all. So the report counts only beside an answer that
+      // cannot be forged that way: a fresh, plain `pending` for the session, which agent-mail
+      // gives only when the directory its settings name is a mailbox it can read. Then doctor
+      // prints its own mailbox line. The same answer says that this agent-mail is 2.5 or
+      // later, which every question about a channel needs, whatever an earlier reading said.
+      const plain = await this.deps.run(["pending", name, "--format", "json"]);
+      if (plain.spawnError || plain.timedOut || plain.truncated || plain.aborted || plain.stderr.trim() !== "" || plain.code !== 0 || plain.signal !== null) return null;
+      const parsed = parseStatus(plain.stdout);
+      if (parsed.kind !== "ok" || parsed.status.name !== name || !versionAtLeast(parsed.status.agentMail, 2, 5)) return null;
       result = await this.deps.run(["doctor", name]);
     } catch (error) {
       this.fail(error);
@@ -1588,7 +1598,11 @@ export class Controller {
         // Only an agent-mail of 2.5 or later is asked: an answer that names an older one is not this program's.
         if (!versionAtLeast(parsed.status.agentMail, 2, 5)) return "unknown";
         const found = parsed.status.channels.find((one) => one.name === channel);
-        return found === undefined ? "unknown" : found.missing ? "missing" : "there";
+        // The channel was pinned for this run, so the answer lists it as pinned; and agent-mail
+        // counts nothing in a channel that is missing. An answer that says otherwise contradicts itself.
+        if (found === undefined || !found.pinned) return "unknown";
+        if (found.missing) return found.unread === 0 ? "missing" : "unknown";
+        return "there";
       }
       // agent-mail ends a refusal with status 1: the same words from a run that was killed, or that
       // ended with any other status, settle nothing.
@@ -1747,7 +1761,7 @@ export class Controller {
     // The dialogs can stay open for as long as John likes. If the session reads another mailbox
     // by now, what he confirmed was asked of the wrong one: nothing is created.
     const moved = (): string =>
-      "the mailbox directory this session reads is not the one it read when the line was typed (agent-mail's settings changed meanwhile), or it can no longer be established";
+      "the mailbox directory this session reads is not the one it read when the line was typed (agent-mail's settings changed meanwhile), or it can no longer be established, or agent-mail is no longer one of 2.5 or later";
     if ((await this.mailboxDir(name)) !== dir) {
       if (this.stopped) return "agent-mail: stopped";
       return stopped([`agent-mail: ${plus(missing)} ${missing.length === 1 ? "was" : "were"} not created, though you confirmed ${missing.length === 1 ? "it" : "them"}: ${moved()}.`], [], `next: ${AGAIN}; you are asked again.`);
@@ -1759,6 +1773,13 @@ export class Controller {
     const order = [...purposes.keys()];
     for (const [index, channel] of order.entries()) {
       const purpose = purposes.get(channel) as string;
+      // Before each creation after the first, too: the directory and agent-mail's version are established again.
+      if (index > 0 && (await this.mailboxDir(name)) !== dir) {
+        if (this.stopped) return "agent-mail: stopped";
+        const rest = order.slice(index);
+        return stopped([`agent-mail: ${plus(rest)} ${rest.length === 1 ? "was" : "were"} not created, though you confirmed ${rest.length === 1 ? "it" : "them"}: ${moved()}.`], created, `next: ${AGAIN}; you are asked again.`);
+      }
+      if (this.stopped) return "agent-mail: stopped";
       let result: RunResult;
       let thrown: string | null = null;
       try {
