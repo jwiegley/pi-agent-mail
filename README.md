@@ -80,8 +80,9 @@ The channel is made, and the line wired, in the mailbox the session reads, and n
 `agent-mail channel create` takes no session name and makes a channel in agent-mail's usual
 mailbox, while agent-mail's settings can give one session a mailbox directory of its own. So once
 a channel proves missing, the command takes the session's directory from the mailbox line of
-`agent-mail doctor NAME` (which writes nothing; the directory is resolved at once to its real, absolute path, so that
-neither a relative path nor a symlink can come to mean another directory later) and hands it to agent-mail itself, as one `--dir=DIRECTORY` argument: with the question asked
+`agent-mail doctor NAME` (which writes nothing), resolves it to its real, absolute path, and hands
+it to agent-mail itself as one `--dir=DIRECTORY` argument. The filesystem follows symlinks before
+interpreting subsequent `..` components. The command names that path with the question asked
 once more of that directory, with every creation, and with every subscribe and unsubscribe of that
 line, whose result is read back from the same directory. No notice shows the directory. It is
 established again once the dialogs are answered, which can take as long as John likes, and after
@@ -104,11 +105,11 @@ ends, and agent-mail's refusal of a name only from a run that ended as its refus
 JSON that names a key twice is no answer, nor is one that contradicts itself: a missing channel
 with unread posts, an asked channel that is not listed as pinned, a refusal with more than a
 refusal's five keys, a status or a channel record with a key agent-mail does not write. The first
-unclear answer ends the asking: no further channel is asked about. A refresh beside anything on
-standard error counts as failed, and standard error that was cut for its length never reads as
-empty. When the refresh at the start of the line fails, neither
-the subscriptions nor agent-mail's version is known, so a Pi with dialogs asks agent-mail and John
-nothing more and changes no subscription. Before
+unclear answer ends the asking: no further channel is asked about. Initial, recovery, and pinned
+subscription reads require the same plain status. A read beside anything on standard error counts
+as failed, and standard error cut for its length never reads as empty. If the first read fails,
+nothing is created or wired, with or without dialogs. If the pinned read before wiring fails,
+already-created channels remain, but no subscription changes. Before
 agent-mail 2.6, a line that created a channel is never handed to the agent's own server, which
 takes no directory: when that server holds the lock, the notice says to run the line again in a
 few minutes. A line whose channels all exist asks for no directory and is wired as it always was.

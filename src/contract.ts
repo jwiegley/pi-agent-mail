@@ -260,9 +260,17 @@ function mailName(value: unknown, what: string): string {
   return value;
 }
 
-function channel(value: unknown, index: number): ChannelStatus {
+function requireKeys(value: Record<string, unknown>, keys: readonly string[], what: string): void {
+  if (Object.keys(value).length !== keys.length || !keys.every((key) => Object.hasOwn(value, key))) refuse(`${what} has unexpected keys`);
+}
+
+const CHANNEL_KEYS = ["name", "unread", "wake", "write", "pinned", "missing"] as const;
+const REFUSAL_KEYS = ["v", "agent_mail", "error", "name", "problem"] as const;
+
+function channel(value: unknown, index: number, strict: boolean): ChannelStatus {
   if (!isObject(value)) refuse(`channel ${index} is not an object`);
-  return {
+  if (strict) requireKeys(value, CHANNEL_KEYS, `channel ${index}`);
+  const status = {
     name: mailName(value.name, `channel ${index}'s name`),
     unread: count(value.unread, `channel ${index}'s unread`),
     wake: flag(value.wake, `channel ${index}'s wake`),
@@ -270,11 +278,13 @@ function channel(value: unknown, index: number): ChannelStatus {
     pinned: flag(value.pinned, `channel ${index}'s pinned`),
     missing: flag(value.missing, `channel ${index}'s missing`),
   };
+  if (strict && status.missing && status.unread !== 0) refuse(`channel ${index} is missing but has unread posts`);
+  return status;
 }
 
-function channels(value: unknown): ChannelStatus[] {
+function channels(value: unknown, strict: boolean): ChannelStatus[] {
   if (!Array.isArray(value) || value.length > MAX_CHANNELS) refuse("channels is not a list of at most 256");
-  const list = value.map(channel);
+  const list = value.map((item, index) => channel(item, index, strict));
   if (new Set(list.map((c) => c.name)).size !== list.length) refuse("channels repeat a name");
   return list;
 }
@@ -284,16 +294,18 @@ function names(value: unknown, what: string): string[] {
   return value.map((item, index) => mailName(item, `${what} ${index}`));
 }
 
-function ring(value: unknown): RingCounts | null {
+function ring(value: unknown, strict: boolean): RingCounts | null {
   if (value === null) return null;
   if (!isObject(value)) refuse("ring is not an object");
+  if (strict) requireKeys(value, ["digest", "direct", "channel"], "ring");
   if (typeof value.digest !== "string" || !DIGEST_RE.test(value.digest)) refuse("ring's digest is not 12 hex digits");
   return { digest: value.digest, direct: count(value.direct, "ring's direct"), channel: count(value.channel, "ring's channel") };
 }
 
-function lastDelivery(value: unknown): LastDelivery | null {
+function lastDelivery(value: unknown, strict: boolean): LastDelivery | null {
   if (value === null) return null;
   if (!isObject(value)) refuse("last_delivery is not an object");
+  if (strict) requireKeys(value, ["at", "items", "possibly_unseen"], "last_delivery");
   if (typeof value.at !== "string" || !STAMP_RE.test(value.at)) refuse("last_delivery's at is not a UTC stamp");
   return {
     at: value.at,
@@ -367,11 +379,12 @@ function decode(text: string): Record<string, unknown> {
   return value;
 }
 
-/** One `agent-mail pending --format json` answer, read strictly. */
-export function parseStatus(text: string): StatusResult {
+/** One `agent-mail pending --format json` answer. With `strict`, unknown keys and contradictions are refused. */
+export function parseStatus(text: string, { strict = false } = {}): StatusResult {
   try {
     const value = decode(text);
     if ("error" in value) {
+      if (strict) requireKeys(value, REFUSAL_KEYS, "the refusal");
       if (typeof value.error !== "string" || !ERROR_CODE_RE.test(value.error)) refuse("error is not an error code");
       if (typeof value.problem !== "string") refuse("problem is not text");
       const name = value.name === null ? null : mailName(value.name, "name");
@@ -380,6 +393,7 @@ export function parseStatus(text: string): StatusResult {
     for (const key of SUCCESS_KEYS) {
       if (!(key in value)) refuse(`${key} is missing`);
     }
+    if (strict) requireKeys(value, ["v", "agent_mail", ...SUCCESS_KEYS], "the status");
     return {
       kind: "ok",
       status: {
@@ -389,11 +403,11 @@ export function parseStatus(text: string): StatusResult {
         paused: flag(value.paused, "paused"),
         direct: count(value.direct, "direct"),
         broadcast: count(value.broadcast, "broadcast"),
-        channels: channels(value.channels),
+        channels: channels(value.channels, strict),
         writeTargets: names(value.write_targets, "write_targets"),
         defaultChannel: mailName(value.default_channel, "default_channel"),
-        ring: ring(value.ring),
-        lastDelivery: lastDelivery(value.last_delivery),
+        ring: ring(value.ring, strict),
+        lastDelivery: lastDelivery(value.last_delivery, strict),
       },
     };
   } catch (error) {
@@ -596,29 +610,8 @@ export function refusesChannelName(text: string, name: string, channel: string):
     const value = decode(text);
     // Only an agent-mail of 2.5 or later is asked at all: an answer that names an older one is not this program's.
     if (!versionAtLeast(value.agent_mail as string, 2, 5)) return false;
-    // A refusal holds these five keys and no other: one that also lists channels, say, says two things.
-    if (Object.keys(value).sort().join(" ") !== "agent_mail error name problem v") return false;
+    requireKeys(value, REFUSAL_KEYS, "the refusal");
     return value.error === "bad_setting" && value.name === name && value.problem === `--channels is ['${channel}']; the channel name '${channel}' is reserved`;
-  } catch (error) {
-    if (error instanceof Refused) return false;
-    throw error;
-  }
-}
-
-const STATUS_KEYS = "agent_mail broadcast channels default_channel direct host last_delivery name paused ring v write_targets";
-const CHANNEL_KEYS = "missing name pinned unread wake write";
-
-/**
- * True when TEXT is a status of agent-mail 2.5 or 2.6 to the letter: the keys it writes and no
- * other, in the answer and in each channel's record. /mailbox takes an answer about a channel,
- * or about the session's mailbox, only from such a text: one with a key more says something
- * this extension does not understand.
- */
-export function plainStatus(text: string): boolean {
-  try {
-    const value = decode(text);
-    const keys = (object: Record<string, unknown>) => Object.keys(object).sort().join(" ");
-    return keys(value) === STATUS_KEYS && Array.isArray(value.channels) && value.channels.every((one) => isObject(one) && keys(one) === CHANNEL_KEYS);
   } catch (error) {
     if (error instanceof Refused) return false;
     throw error;

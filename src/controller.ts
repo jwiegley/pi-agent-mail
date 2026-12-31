@@ -23,7 +23,6 @@ import {
   parseRingLine,
   parseStatus,
   parseTaken,
-  plainStatus,
   refusesChannelName,
   signalName,
   versionAtLeast,
@@ -217,10 +216,18 @@ function exitWords(result: RunResult): string {
   return result.signal === null ? "oddly" : `on ${signalName(result.signal)}`;
 }
 
+/** Only a completed, untainted `pending --format json` run can inform a mailbox decision. */
+function pendingAnswer(result: RunResult): StatusResult | null {
+  if (result.spawnError || result.timedOut || result.truncated || result.aborted || result.signal !== null || result.stderr.trim() !== "") return null;
+  return parseStatus(result.stdout, { strict: true });
+}
+
 function describeFailure(result: RunResult, parsed: StatusResult | null): string {
   if (result.spawnError) return `agent-mail could not run (${spawnReason(result.spawnError)})`;
   if (result.timedOut) return "agent-mail did not answer within 10 s";
   if (result.truncated) return "agent-mail's answer was too long";
+  if (result.aborted) return "agent-mail's run was stopped";
+  if (result.stderr.trim() !== "") return "agent-mail wrote to standard error";
   if (parsed?.kind === "error") return `${errorWords(parsed.error)}: ${parsed.problem}`;
   if (parsed?.kind === "invalid") return `agent-mail's answer was not understood (${parsed.reason})`;
   return `agent-mail exited ${exitWords(result)}`;
@@ -241,6 +248,7 @@ interface JoinStep {
 
 /** The step as something still to do: "drop +a", "!++a". */
 const pendingLabel = (step: JoinStep): string => step.label.replace(/^dropped /, "drop ");
+const topicLabel = (spec: TopicSpec): string => `${spec.write ? "!" : ""}${spec.wake ? "++" : "+"}${spec.channel}`;
 
 /**
  * STEP as the mailbox, read as STATUS, has it now: the step's own label when the mailbox is as
@@ -623,10 +631,10 @@ export class Controller {
       const why = describeFailure(result, null);
       return first ? this.becomeInactive(why) : this.becomeError("agent-mail could not run", why);
     }
-    const parsed = result.timedOut || result.truncated ? null : parseStatus(result.stdout);
+    const parsed = pendingAnswer(result);
     if (parsed?.kind === "ok" && result.code === 0) return this.becomeFull(parsed.status);
-    if (parsed?.kind === "error" && parsed.error === "no_identity") return this.becomeNameless(parsed.problem);
-    if (parsed?.kind === "error") {
+    if (parsed?.kind === "error" && result.code === 1 && parsed.error === "no_identity") return this.becomeNameless(parsed.problem);
+    if (parsed?.kind === "error" && result.code === 1) {
       this.name = parsed.name;
       return this.becomeError(errorWords(parsed.error), parsed.problem);
     }
@@ -687,9 +695,8 @@ export class Controller {
   private async refreshFull(): Promise<void> {
     const result = await this.deps.run(["pending", this.name as string, "--format", "json"]);
     if (this.stopped) return;
-    const parsed = result.spawnError || result.timedOut || result.truncated ? null : parseStatus(result.stdout);
-    // agent-mail answers on standard output alone: an answer beside anything on standard error is no clean one.
-    if (parsed?.kind === "ok" && result.code === 0 && result.signal === null && result.stderr.trim() === "" && parsed.status.name === this.name) {
+    const parsed = pendingAnswer(result);
+    if (parsed?.kind === "ok" && result.code === 0 && parsed.status.name === this.name) {
       this.status = parsed.status;
       this.stale = false;
       this.lastFailure = null;
@@ -1015,7 +1022,7 @@ export class Controller {
         const name = this.name;
         const result = await this.deps.run(["pending", name, "--format", "json"]);
         if (this.stopped) return null;
-        const parsed = result.spawnError || result.timedOut || result.truncated ? null : parseStatus(result.stdout);
+        const parsed = pendingAnswer(result);
         if (parsed?.kind !== "ok" || result.code !== 0 || parsed.status.name !== name) {
           this.stale = true;
           this.lastFailure = describeFailure(result, parsed);
@@ -1341,7 +1348,7 @@ export class Controller {
           channel: spec.channel,
           wake: spec.wake,
           write: spec.write,
-          label: `${spec.write ? "!" : ""}${spec.wake ? "++" : "+"}${spec.channel}`,
+          label: topicLabel(spec),
           args: [...pin, "subscribe", name, spec.channel, spec.wake ? "--wake" : "--no-wake", spec.write ? "--write" : "--no-write", ...mine],
           call: `subscribe {"channel": "${spec.channel}", "wake": ${spec.wake}, "write": ${spec.write}}`,
         })),
@@ -1356,18 +1363,18 @@ export class Controller {
       // After a refresh that failed, neither the session's subscriptions nor agent-mail's version
       // is known: the last reading may be of another agent-mail. Nothing is asked of agent-mail
       // or of John on the strength of it, and no subscription is changed.
-      if (ask !== null && this.stale) {
+      if (this.stale) {
         return [
           ...note,
           "agent-mail: /mailbox did not wire this line: agent-mail gave no usable answer when it was asked for this session's subscriptions, so neither they nor its version could be established. You were asked nothing.",
           "wired: nothing. No channel was created, and no subscription was changed.",
-          `not wired: ${plan(status, []).filter((step) => step.op === "subscribe").map(pendingLabel).join(", ")}`,
+          `not wired: ${all.map(topicLabel).join(", ")}`,
           `next: ${AGAIN}. If it answers this again, \`agent-mail doctor ${name}\` in a shell says what is wrong with the mailbox and the settings in agent-mail's own words, and writes nothing.`,
           this.details(),
         ].join("\n");
       }
       if (ask !== null && versionAtLeast(status.agentMail, 2, 5)) {
-        const made = await this.createMissing(name, status, all.map((spec) => spec.channel), ask, note, plan(status, []).map(pendingLabel).join(", "), !this.stale);
+        const made = await this.createMissing(name, status, all.map((spec) => spec.channel), ask, note, plan(status, []).map(pendingLabel).join(", "));
         if (this.stopped) return "agent-mail: stopped";
         // A notice: something was not created, so no subscription was changed.
         if (typeof made === "string") return made;
@@ -1380,7 +1387,7 @@ export class Controller {
         if (dir === null) return this.stale ? null : this.status;
         try {
           const result = await this.deps.run([...pin, "pending", name, "--format", "json"]);
-          const parsed = result.spawnError || result.timedOut || result.truncated ? null : parseStatus(result.stdout);
+          const parsed = pendingAnswer(result);
           return parsed?.kind === "ok" && result.code === 0 && parsed.status.name === name ? parsed.status : null;
         } catch (error) {
           this.fail(error);
@@ -1393,8 +1400,20 @@ export class Controller {
       if (dir !== null) {
         await this.refresh();
         if (this.stopped) return "agent-mail: stopped";
-        latest = (await readPinned()) ?? status;
+        const pinned = await readPinned();
         if (this.stopped) return "agent-mail: stopped";
+        // Neither the earlier reading nor the refreshed light can stand in for a clean answer
+        // from the pinned mailbox: planning an unsubscribe against either can drop the wrong channel.
+        if (pinned === null) {
+          return [
+            ...note,
+            "agent-mail: /mailbox did not wire this line: agent-mail gave no usable answer when it was asked for subscriptions in the selected mailbox.",
+            "wired: nothing. No subscription was changed. Any channels already created remain.",
+            `not wired: ${all.map(topicLabel).join(", ")}`,
+            `next: check the mailbox with /mail, then ${AGAIN}.`,
+          ].join("\n");
+        }
+        latest = pinned;
       }
       const steps = plan(latest, pin);
       // What agent-mail accepted is not yet what the mailbox has: a pin in the settings overrides a
@@ -1540,9 +1559,8 @@ export class Controller {
       // prints its own mailbox line. The same answer says that this agent-mail is 2.5 or
       // later, which every question about a channel needs, whatever an earlier reading said.
       const plain = await this.deps.run(["pending", name, "--format", "json"]);
-      if (plain.spawnError || plain.timedOut || plain.truncated || plain.aborted || plain.stderr.trim() !== "" || plain.code !== 0 || plain.signal !== null) return null;
-      const parsed = parseStatus(plain.stdout);
-      if (parsed.kind !== "ok" || parsed.status.name !== name || !versionAtLeast(parsed.status.agentMail, 2, 5) || !plainStatus(plain.stdout)) return null;
+      const parsed = pendingAnswer(plain);
+      if (parsed?.kind !== "ok" || plain.code !== 0 || parsed.status.name !== name || !versionAtLeast(parsed.status.agentMail, 2, 5)) return null;
       result = await this.deps.run(["doctor", name]);
     } catch (error) {
       this.fail(error);
@@ -1603,25 +1621,16 @@ export class Controller {
   private async channelState(pin: readonly string[], name: string, channel: string): Promise<"there" | "missing" | "refused" | "unknown"> {
     try {
       const result = await this.deps.run([...pin, "pending", name, "--format", "json", "--channel", channel]);
-      if (result.spawnError || result.timedOut || result.truncated || result.aborted) return "unknown";
-      // agent-mail answers this question on standard output alone: anything on standard error
-      // (a warning, a traceback) means the run did not go as an answer's run goes.
-      if (result.stderr.trim() !== "") return "unknown";
-      const parsed = parseStatus(result.stdout);
-      if (parsed.kind === "ok") {
-        if (result.code !== 0 || result.signal !== null || parsed.status.name !== name) return "unknown";
-        // Only an agent-mail of 2.5 or later is asked: an answer that names an older one is not this program's.
-        if (!versionAtLeast(parsed.status.agentMail, 2, 5) || !plainStatus(result.stdout)) return "unknown";
+      const parsed = pendingAnswer(result);
+      if (parsed?.kind === "ok") {
+        if (result.code !== 0 || parsed.status.name !== name || !versionAtLeast(parsed.status.agentMail, 2, 5)) return "unknown";
+        // The channel was pinned for this run, so the answer must list it as pinned.
         const found = parsed.status.channels.find((one) => one.name === channel);
-        // The channel was pinned for this run, so the answer lists it as pinned; and agent-mail
-        // counts nothing in a channel that is missing. An answer that says otherwise contradicts itself.
         if (found === undefined || !found.pinned) return "unknown";
-        if (found.missing) return found.unread === 0 ? "missing" : "unknown";
-        return "there";
+        return found.missing ? "missing" : "there";
       }
-      // agent-mail ends a refusal with status 1: the same words from a run that was killed, or that
-      // ended with any other status, settle nothing.
-      return result.code === 1 && result.signal === null && refusesChannelName(result.stdout, name, channel) ? "refused" : "unknown";
+      // A refusal settles nothing unless it came from a clean run that exited 1.
+      return parsed?.kind === "error" && result.code === 1 && refusesChannelName(result.stdout, name, channel) ? "refused" : "unknown";
     } catch (error) {
       this.fail(error);
       return "unknown";
@@ -1658,7 +1667,6 @@ export class Controller {
     ask: Asker,
     note: readonly string[],
     planned: string,
-    fresh: boolean,
   ): Promise<string | { created: string[]; dir: string | null }> {
     const plus = (list: readonly string[]): string => list.map((channel) => `+${channel}`).join(", ");
     const doctor = `\`agent-mail doctor ${name}\` in a shell says what is wrong with the mailbox and the settings in agent-mail's own words, and writes nothing`;
@@ -1674,31 +1682,23 @@ export class Controller {
         this.details(),
       ].join("\n");
 
-    const unsettledNotice = (unsettled: readonly string[]): string =>
+    const unsettledNotice = (channel: string): string =>
       stopped(
-        [`agent-mail: whether ${plus(unsettled)} ${unsettled.length === 1 ? "exists" : "exist"} could not be established: agent-mail gave no usable answer when it was asked. You were asked nothing.`],
+        [`agent-mail: whether +${channel} exists could not be established: agent-mail gave no usable answer when it was asked. You were asked nothing.`],
         [],
         `next: ${AGAIN}. If it answers this again, ${doctor}.`,
       );
-    // The channels whose existence is not known from the session's own subscriptions, asked
-    // of the mailbox the session reads by its settings.
-    // STATUS says which channels exist only when it was read just now (FRESH): after a refresh
-    // that failed it is an old answer, and every topic of the line is asked about.
-    const asked = channels.filter((channel) => {
-      const known = status.channels.find((one) => one.name === channel);
-      return !fresh || known === undefined || known.missing;
-    });
+    // Only a fresh status reaches here. Ask about the channels it does not show as present.
+    const asked = channels.filter((channel) => !status.channels.some((known) => known.name === channel && !known.missing));
     const candidates: string[] = [];
-    let unsettled: string[] = [];
     for (const channel of asked) {
       const state = await this.channelState([], name, channel);
       if (this.stopped) return "agent-mail: stopped";
       // The first unclear answer ends the asking: no further channel is asked about (the
       // answer may be an older agent-mail's, whose every such question would publish a pin).
-      if (state === "unknown") return unsettledNotice([channel]);
+      if (state === "unknown") return unsettledNotice(channel);
       if (state !== "there") candidates.push(channel);
     }
-    if (unsettled.length > 0) return unsettledNotice(unsettled);
     // Every channel exists: no directory is needed, and the line is wired as it always was.
     if (candidates.length === 0) return { created: [], dir: null };
 
@@ -1719,17 +1719,15 @@ export class Controller {
     // Asked once more, of that directory: what John is asked about is what the creation will find.
     const missing: string[] = [];
     const unnameable = new Set<string>();
-    unsettled = [];
     for (const channel of candidates) {
       const state = await this.channelState(pin, name, channel);
       if (this.stopped) return "agent-mail: stopped";
-      if (state === "unknown") return unsettledNotice([channel]);
+      if (state === "unknown") return unsettledNotice(channel);
       // A name agent-mail will not take is asked about as a missing channel is: its creation
       // then fails with agent-mail's own reason, before any subscription is touched.
       if (state === "refused") unnameable.add(channel);
       if (state === "missing" || state === "refused") missing.push(channel);
     }
-    if (unsettled.length > 0) return unsettledNotice(unsettled);
     if (missing.length === 0) return { created: [], dir };
 
     // The dialogs: one confirmation and one purpose for each channel, until one is not given.

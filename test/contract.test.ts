@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { errnoCode, errorKind, errorWords, isMailName, parseHandoverHead, parseRefusal, parseRingLine, parseStatus, parseTaken, plainStatus, safeProblem, signalName, versionAtLeast } from "../src/contract.ts";
+import { errnoCode, errorKind, errorWords, isMailName, parseHandoverHead, parseRefusal, parseRingLine, parseStatus, parseTaken, safeProblem, signalName, versionAtLeast } from "../src/contract.ts";
 
 const SUCCESS = {
   v: 1,
@@ -438,15 +438,19 @@ describe("an answer that names a key twice", () => {
   });
 });
 
-describe("plainStatus", () => {
-  test("is a status to the letter: the keys agent-mail writes and no other, in the answer and in each channel's record", () => {
-    expect(plainStatus(line({ ...SUCCESS }))).toBe(true);
-    expect(plainStatus(line({ ...SUCCESS, note: "x" }))).toBe(false);
-    expect(plainStatus(line({ ...SUCCESS, channels: [{ ...SUCCESS.channels[0], error: "internal_error" }] }))).toBe(false);
-    const { host: _host, ...less } = SUCCESS;
-    expect(plainStatus(line(less))).toBe(false);
-    expect(plainStatus(line(FAILURE))).toBe(false);
-    expect(plainStatus("not JSON")).toBe(false);
+describe("parseStatus in strict mode", () => {
+  test("rejects extra keys and contradictions in successful statuses and refusals", () => {
+    const read = (text: string) => parseStatus(text, { strict: true }).kind;
+    expect(read(line(SUCCESS))).toBe("ok");
+    expect(read(line(FAILURE))).toBe("error");
+    expect(read(line({ ...FAILURE, channels: SUCCESS.channels }))).toBe("invalid");
+    expect(read(withChange((s) => (s.note = "x")))).toBe("invalid");
+    expect(read(withChange((s) => (s.channels[0].error = "internal_error")))).toBe("invalid");
+    expect(read(withChange((s) => (s.channels[0].missing = true)))).toBe("invalid");
+    expect(read(withChange((s) => (s.ring.error = "internal_error")))).toBe("invalid");
+    expect(read(withChange((s) => (s.last_delivery.error = "internal_error")))).toBe("invalid");
+    expect(read(withChange((s) => delete s.host))).toBe("invalid");
+    expect(read("not JSON")).toBe("invalid");
   });
 });
 

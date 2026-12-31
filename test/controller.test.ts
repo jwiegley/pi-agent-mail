@@ -1242,7 +1242,7 @@ describe("/mailbox: the join line, wired by the extension", () => {
     // An exception of the extension's own, with a name and a code of its own making.
     let broken = false;
     const own = harness((args) => {
-      if (broken) throw Object.assign(new Error("x"), { name: "Hunter2Error", code: "EHUNTER2" });
+      if (broken && args[0] === "subscribe") throw Object.assign(new Error("x"), { name: "Hunter2Error", code: "EHUNTER2" });
       return fullScript()(args);
     });
     await own.controller.start("tui");
@@ -1559,14 +1559,14 @@ describe("/mailbox: the join line, wired by the extension", () => {
     expect(wiring(h).some((line) => line.startsWith("subscribe pi b"))).toBe(false);
   });
 
-  test("when every run throws, the notice still names the step and claims nothing it could not read", async () => {
+  test("when a wiring step and every subsequent run throw, the notice names the step and claims nothing it could not read", async () => {
     let broken = false;
     const h = harness((args) => {
+      if (args[0] === "subscribe") broken = true;
       if (broken) throw Object.assign(new Error("spawn /h/secret-text/bin/agent-mail ENOENT"), { code: "ENOENT" });
       return fullScript()(args);
     });
     await h.controller.start("tui");
-    broken = true;
     const texts = [await h.controller.mailbox("pi +a"), await h.controller.command("check"), await h.controller.command("")];
     expect(texts[0].split("\n")).toEqual([
       "agent-mail: subscribe +fleet failed; the wiring stopped there.",
@@ -1624,8 +1624,13 @@ describe("/mailbox: the join line, wired by the extension", () => {
     // John's own case on agent-mail 2.5: the session has +fleet, quiet, and the line asks for one more topic.
     const QUIET: Sub[] = [{ name: "fleet", unread: 0, wake: false, write: false, pinned: false, missing: false }];
     const LIKELY = "this session's own agent-mail server, which most likely holds the lock, though that was not confirmed";
-    const join = async (prepare: (h: ReturnType<typeof harness>) => void, pending: () => RunResult | undefined = () => undefined) => {
-      const h = harness(keeping((args) => (args[0] === "subscribe" ? { result: refused(4) } : undefined), "2.5.0", pending, QUIET));
+    const join = async (prepare: (h: ReturnType<typeof harness>) => void, afterRefusal: () => RunResult | undefined = () => undefined) => {
+      let refusedWiring = false;
+      const h = harness(keeping((args) => {
+        if (args[0] !== "subscribe") return undefined;
+        refusedWiring = true;
+        return { result: refused(4) };
+      }, "2.5.0", () => (refusedWiring ? afterRefusal() : undefined), QUIET));
       await h.controller.start("tui");
       prepare(h);
       const answer = h.controller.mailbox("pi +treasury-fleet");
@@ -1660,14 +1665,7 @@ describe("/mailbox: the join line, wired by the extension", () => {
     ]);
     expect(asked.h.wakes.length).toBe(1);
     // When the mailbox cannot be read afterwards, nothing is said to be in effect or not.
-    let failing = false;
-    const blind = await join(
-      (h) => {
-        h.setIdle(false);
-        failing = true;
-      },
-      () => (failing ? { ...ok(""), code: null, timedOut: true } : undefined),
-    );
+    const blind = await join((h) => h.setIdle(false), () => ({ ...ok(""), code: null, timedOut: true }));
     expect(blind.lines[3]).toBe("not checked: agent-mail did not answer afterwards, so which of these are in effect already is not known; /mail shows the subscriptions once it answers.");
     expect(blind.lines.join("\n")).not.toContain("in effect already, as");
     expect(blind.lines.join("\n")).not.toContain("not in effect yet");
@@ -2690,21 +2688,65 @@ describe("/mailbox: the join line, wired by the extension", () => {
     expect(wiring(h)).toEqual([]);
   });
 
-  test("a refresh that answers beside a traceback on standard error counts as failed: no subscription is changed", async () => {
-    let armed = false;
-    const w = world({ extra: ["a"] });
-    const script: Script = (args) => {
-      const answer = w.script(args);
-      return armed && unpinned(args).join(" ") === "pending pi --format json" ? { ...(answer as RunResult), stderr: `${" ".repeat(10)}Traceback (most recent call last):\nKeyError: 'x'\n` } : answer;
-    };
-    const h = harness(script);
+  const withTraceback = (answer: RunResult): RunResult => ({ ...answer, stderr: "  Traceback (most recent call last):\nKeyError: 'hidden detail'\n" });
+
+  test("an unclear initial refresh stops wiring with or without dialogs", async () => {
+    const unclear = [
+      () => withTraceback(json(status())),
+      () => json(status({ channels: CHANNELS.map((row) => ({ ...row, error: "internal_error" })) })),
+    ];
+    for (const answer of unclear) {
+      for (const withDialogs of [true, false]) {
+        let armed = false;
+        const w = world({ extra: ["a"], plain: () => (armed ? answer() : undefined) });
+        const h = harness(w.script);
+        await h.controller.start("tui");
+        armed = true;
+        const j = john();
+        const lines = (await h.controller.mailbox("pi +a", withDialogs ? j.ask : null)).split("\n");
+        expect(lines[0]).toContain("agent-mail: /mailbox did not wire this line: agent-mail gave no usable answer when it was asked for this session's subscriptions");
+        expect(wiring(h)).toEqual([]);
+        expect(j.dialogs).toEqual([]);
+        expect(h.runs.some((args) => args.includes("--channel"))).toBe(false);
+      }
+    }
+  });
+
+  test("a traceback-tainted recovery probe cannot authorize channel queries, dialogs or wiring", async () => {
+    let recover = false;
+    const w = world();
+    const h = harness((args) => {
+      if (args.join(" ") === "pending --format json") {
+        return recover ? withTraceback(json(status({ agent_mail: "2.6.0" }))) : failure("mailbox_missing", "pi");
+      }
+      return w.script(args);
+    });
     await h.controller.start("tui");
-    armed = true;
-    const j = john();
-    const lines = (await h.controller.mailbox("pi +a", j.ask)).split("\n");
-    expect(lines[0]).toContain("agent-mail: /mailbox did not wire this line: agent-mail gave no usable answer when it was asked for this session's subscriptions");
-    expect(wiring(h)).toEqual([]);
+    recover = true;
+    const j = john(true, "must not be used");
+    const said = await h.controller.mailbox("pi ++new", j.ask);
+    expect(said).toContain("/mailbox cannot wire this session now; nothing was changed");
+    expect(said).not.toContain("hidden detail");
     expect(j.dialogs).toEqual([]);
+    expect(wiring(h)).toEqual([]);
+    expect(creations(h)).toEqual([]);
+    expect(h.runs.some((args) => args.includes("--channel"))).toBe(false);
+  });
+
+  test("an unclear pinned refresh leaves confirmed creations in place but changes no subscription", async () => {
+    for (const unclear of [withTraceback(json(status({ channels: CHANNELS }))), ok("", 1)]) {
+      const w = world();
+      const h = harness((args) => (args.join(" ") === "--dir=/m pending pi --format json" ? unclear : w.script(args)));
+      await h.controller.start("tui");
+      const lines = (await h.controller.mailbox("pi ++new", john(true, "new purpose").ask)).split("\n");
+      expect(lines[0]).toBe("agent-mail: created +new, with the purpose: new purpose");
+      expect(lines[1]).toContain("/mailbox did not wire this line");
+      expect(lines[2]).toBe("wired: nothing. No subscription was changed. Any channels already created remain.");
+      expect(lines.join("\n")).not.toContain("hidden detail");
+      expect(creations(h)).toHaveLength(1);
+      expect(wiring(h)).toEqual([]);
+      expect(w.subs.has("old")).toBe(true);
+    }
   });
 
   test("a doctor report is read by its structure: a line that looks like a mailbox line anywhere else establishes no directory", async () => {
