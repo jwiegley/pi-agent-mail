@@ -6,7 +6,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { type ChildProcess, execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative as relativePath } from "node:path";
 
@@ -698,6 +698,37 @@ describe.skipIf(!ASKS)("/mailbox creates a channel, for real", () => {
     const made = await joinAs("relative", rel, "relative ++standing !+made-here", [true, "made in the relative mailbox"]);
     expect(made.lines.slice(0, 2)).toEqual(["agent-mail: created +made-here, with the purpose: made in the relative mailbox", "agent-mail: relative joined: +fleet, ++standing, !+made-here"]);
     expect(readdirSync(mailbox).filter((entry) => entry.startsWith("+")).sort()).toEqual(["+fleet", "+made-here", "+standing"]);
+  }, 60_000);
+
+  test("a relative path follows a symlink before resolving its parent, for creation and wiring", async () => {
+    const actual = join(root, "symlink-target");
+    const lexical = join(root, "symlink-origin");
+    const child = join(actual, "child");
+    for (const directory of [child, lexical, join(root, "home"), join(root, "tmp")]) mkdirSync(directory, { recursive: true });
+    symlinkSync(child, join(lexical, "link"), "dir");
+    // `join` would collapse `..` before the filesystem could follow the link.
+    const relative = `${relativePath(process.cwd(), lexical)}/link/..`;
+    const config = join(root, "tmp", "symlink.json");
+    writeFileSync(config, JSON.stringify({ dir: relative }));
+    const env: NodeJS.ProcessEnv = { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: join(root, "home"), TMPDIR: join(root, "tmp"), AGENT_MAIL_CONFIG: config, AGENT_MAIL_NAME: "symlink" };
+    const run = (mailbox: string, ...args: string[]) => execFileSync(PROGRAM as string, [`--dir=${mailbox}`, ...args], { env, encoding: "utf8" });
+    for (const mailbox of [actual, lexical]) {
+      run(mailbox, "init");
+      run(mailbox, "channel", "create", "fleet", "--purpose", "the default channel");
+      run(mailbox, "channel", "create", "old", "--purpose", "a channel to drop");
+      run(mailbox, "subscribe", "symlink", "old");
+    }
+    const unrelated = snapshot(lexical);
+    expect(unrelated.length).toBeGreaterThan(0);
+    const made = await joinAs("symlink", env, "symlink !++made-here", [true, "made at the symlink target"]);
+    expect(made.lines.slice(0, 2)).toEqual([
+      "agent-mail: created +made-here, with the purpose: made at the symlink target",
+      "agent-mail: symlink joined: dropped +old, +fleet, !++made-here",
+    ]);
+    expect(existsSync(join(actual, "+made-here"))).toBe(true);
+    expect(snapshot(lexical)).toEqual(unrelated);
+    const answer = parseStatus(run(actual, "pending", "symlink", "--format", "json"));
+    expect(answer.kind === "ok" && answer.status.channels.map(({ name }) => name).sort()).toEqual(["fleet", "made-here"]);
   }, 60_000);
 
   test("settings that change while a dialog is open: nothing is created, in the old mailbox or in the new one", async () => {
