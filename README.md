@@ -87,7 +87,8 @@ reader locks. Before any dialog, the command checks every channel on the line in
 including ones the earlier mailbox showed as present. It names that path with every creation, and with every subscribe and unsubscribe of that
 line, whose result is read back from the same directory. No notice shows the directory. It is
 established again once the dialogs are answered, which can take as long as John likes, and after
-the creations: if the session reads another mailbox by then, nothing more is created or wired. If
+the creations: if the session reads another mailbox or its default channel changes by then, nothing
+more is created or wired. The pinned subscription read before wiring must also have the same default. If
 the settings change later still, while the line is wired, the steps keep to the mailbox John
 confirmed for, nothing is handed to the agent's own server, and the notice says that the session
 reads another mailbox now. When the directory cannot be established, or when agent-mail gives no

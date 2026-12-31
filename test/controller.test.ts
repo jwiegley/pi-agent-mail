@@ -1846,6 +1846,34 @@ describe("/mailbox: the join line, wired by the extension", () => {
     `next: run the same /mailbox line again to be asked again, or leave +${channel} out of the line. ${BY_HAND(channel)}`,
   ];
 
+  test("a changed default stops before creation or before wiring, never unsubscribing the new default", async () => {
+    for (const version of ["2.5.0", "2.6.0"]) {
+      for (const when of ["before-dialog", "during-dialog", "pinned-read"]) {
+        let changed = false;
+        const w = world({ version, plain: () => changed ? json(status({ agent_mail: version, default_channel: "ops", channels: CHANNELS })) : undefined });
+        const h = harness((args) => {
+          if (when === "before-dialog" && args.includes("--channel")) changed = true;
+          if (when === "pinned-read" && args.join(" ") === "--dir=/m pending pi --format json") return json(status({ agent_mail: version, default_channel: "ops", channels: CHANNELS }));
+          return w.script(args);
+        });
+        await h.controller.start("tui");
+        const j = john(true, "purpose");
+        const said = await h.controller.mailbox("pi +new", { confirm: j.ask.confirm, input: async (title, placeholder) => {
+          if (when === "during-dialog") changed = true;
+          return j.ask.input(title, placeholder);
+        } });
+        expect(wiring(h)).toEqual([]);
+        if (when === "pinned-read") {
+          expect(creations(h)).toHaveLength(1);
+          expect(said).toContain("default channel changed");
+        } else {
+          expect(creations(h)).toEqual([]);
+          if (when === "before-dialog") expect(j.dialogs).toEqual([]);
+        }
+      }
+    }
+  });
+
   test("all channels are checked in the mailbox established for creation, not only the initial candidates", async () => {
     for (const version of ["2.5.0", "2.6.0"]) {
       const w = world({ version, extra: ["a"] });
@@ -2337,7 +2365,7 @@ describe("/mailbox: the join line, wired by the extension", () => {
       const lines = (await h.controller.mailbox("pi +one ++two", j.ask)).split("\n");
       expect(j.dialogs.length).toBe(4);
       expect(lines.slice(0, 4)).toEqual([
-        "agent-mail: +one, +two were not created, though you confirmed them: the mailbox directory this session reads is not the one it read when the line was typed (agent-mail's settings changed meanwhile), or it can no longer be established, or agent-mail is no longer one of 2.5 or later.",
+        "agent-mail: +one, +two were not created, though you confirmed them: the mailbox directory or default channel this session reads changed meanwhile, or it can no longer be established, or agent-mail is no longer one of 2.5 or later.",
         "wired: nothing. No channel was created, and no subscription was changed.",
         "not wired: drop +old, +fleet, +one, ++two",
         `next: ${AGAIN}; you are asked again.`,
@@ -2352,7 +2380,7 @@ describe("/mailbox: the join line, wired by the extension", () => {
     await h.controller.start("tui");
     const lines = (await h.controller.mailbox("pi ++new", john(true, "p").ask)).split("\n");
     expect(lines.slice(0, 6)).toEqual([
-      "agent-mail: the line was not wired after the creation: the mailbox directory this session reads is not the one it read when the line was typed (agent-mail's settings changed meanwhile), or it can no longer be established, or agent-mail is no longer one of 2.5 or later.",
+      "agent-mail: the line was not wired after the creation: the mailbox directory or default channel this session reads changed meanwhile, or it can no longer be established, or agent-mail is no longer one of 2.5 or later.",
       "created before it, and still there (a channel cannot be removed):",
       "agent-mail: created +new, with the purpose: p",
       "wired: nothing. No subscription was changed.",
@@ -2641,7 +2669,7 @@ describe("/mailbox: the join line, wired by the extension", () => {
         })
       ).split("\n");
       expect(lines[0]).toBe(
-        "agent-mail: +one, +two were not created, though you confirmed them: the mailbox directory this session reads is not the one it read when the line was typed (agent-mail's settings changed meanwhile), or it can no longer be established, or agent-mail is no longer one of 2.5 or later.",
+        "agent-mail: +one, +two were not created, though you confirmed them: the mailbox directory or default channel this session reads changed meanwhile, or it can no longer be established, or agent-mail is no longer one of 2.5 or later.",
       );
       expect(creations(h)).toEqual([]);
       expect(wiring(h)).toEqual([]);
@@ -2656,7 +2684,7 @@ describe("/mailbox: the join line, wired by the extension", () => {
     await h.controller.start("tui");
     const lines = (await h.controller.mailbox("pi +one ++two", john(true, "one", true, "two").ask)).split("\n");
     expect(lines.slice(0, 4)).toEqual([
-      "agent-mail: +two was not created, though you confirmed it: the mailbox directory this session reads is not the one it read when the line was typed (agent-mail's settings changed meanwhile), or it can no longer be established, or agent-mail is no longer one of 2.5 or later.",
+      "agent-mail: +two was not created, though you confirmed it: the mailbox directory or default channel this session reads changed meanwhile, or it can no longer be established, or agent-mail is no longer one of 2.5 or later.",
       "created before it, and still there (a channel cannot be removed):",
       "agent-mail: created +one, with the purpose: one",
       "wired: nothing. No subscription was changed.",
@@ -2690,7 +2718,7 @@ describe("/mailbox: the join line, wired by the extension", () => {
       })
     ).split("\n");
     cwd = "/one";
-    expect(lines[0]).toContain("agent-mail: +new was not created, though you confirmed it: the mailbox directory this session reads is not the one it read when the line was typed");
+    expect(lines[0]).toContain("agent-mail: +new was not created, though you confirmed it: the mailbox directory or default channel this session reads changed meanwhile");
     expect(moving.runs.some((args) => ["channel", "subscribe", "unsubscribe"].includes(unpinned(args)[0] as string))).toBe(false);
     // A directory that cannot be resolved establishes none.
     const lost = harness(world().script);
@@ -2801,7 +2829,7 @@ describe("/mailbox: the join line, wired by the extension", () => {
       const h = harness(w.script);
       await h.controller.start("tui");
       const lines = (await h.controller.mailbox("pi ++new", john(true, "p").ask)).split("\n");
-      expect(lines[0]).toBe("agent-mail: +new was not created, though you confirmed it: the mailbox directory this session reads is not the one it read when the line was typed (agent-mail's settings changed meanwhile), or it can no longer be established, or agent-mail is no longer one of 2.5 or later.");
+      expect(lines[0]).toBe("agent-mail: +new was not created, though you confirmed it: the mailbox directory or default channel this session reads changed meanwhile, or it can no longer be established, or agent-mail is no longer one of 2.5 or later.");
       expect(creations(h)).toEqual([]);
       expect(wiring(h)).toEqual([]);
       // And as the first report: nothing is asked.

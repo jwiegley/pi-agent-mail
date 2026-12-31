@@ -1404,10 +1404,10 @@ export class Controller {
         if (this.stopped) return "agent-mail: stopped";
         // Neither the earlier reading nor the refreshed light can stand in for a clean answer
         // from the pinned mailbox: planning an unsubscribe against either can drop the wrong channel.
-        if (pinned === null) {
+        if (pinned === null || pinned.defaultChannel !== status.defaultChannel) {
           return [
             ...note,
-            "agent-mail: /mailbox did not wire this line: agent-mail gave no usable answer when it was asked for subscriptions in the selected mailbox.",
+            "agent-mail: /mailbox did not wire this line: agent-mail gave no usable answer for subscriptions in the selected mailbox, or its default channel changed.",
             "wired: nothing. No subscription was changed. Any channels already created remain.",
             `not wired: ${all.map(topicLabel).join(", ")}`,
             `next: check the mailbox with /mail, then ${AGAIN}.`,
@@ -1425,7 +1425,7 @@ export class Controller {
       };
       /** Said when the session no longer reads the mailbox the line was wired in. */
       const movedNote = async (): Promise<string[]> =>
-        dir !== null && (await this.mailboxDir(name)) !== dir
+        dir !== null && (await this.mailboxDir(name, status.defaultChannel)) !== dir
           ? [
               "agent-mail: note: agent-mail's settings changed while the line was wired. It was wired in the mailbox directory this session read when the line was typed; the session reads another now, or the one it reads cannot be established. " +
                 "/mail and the details here show the one it reads now. Run the same /mailbox line again to wire that one.",
@@ -1549,7 +1549,7 @@ export class Controller {
    * every step of a line that needed one. It is one argument, through no shell, and no notice
    * shows it. It is resolved to its real, absolute path here (see Deps.resolveDir).
    */
-  private async mailboxDir(name: string): Promise<string | null> {
+  private async mailboxDir(name: string, defaultChannel: string): Promise<string | null> {
     let result: RunResult;
     try {
       // doctor's report is text, and a directory that is missing, unreadable or no mailbox is
@@ -1560,7 +1560,7 @@ export class Controller {
       // later, which every question about a channel needs, whatever an earlier reading said.
       const plain = await this.deps.run(["pending", name, "--format", "json"]);
       const parsed = pendingAnswer(plain);
-      if (parsed?.kind !== "ok" || plain.code !== 0 || parsed.status.name !== name || !versionAtLeast(parsed.status.agentMail, 2, 5)) return null;
+      if (parsed?.kind !== "ok" || plain.code !== 0 || parsed.status.name !== name || parsed.status.defaultChannel !== defaultChannel || !versionAtLeast(parsed.status.agentMail, 2, 5)) return null;
       result = await this.deps.run(["doctor", name]);
     } catch (error) {
       this.fail(error);
@@ -1703,7 +1703,7 @@ export class Controller {
     if (candidates.length === 0) return { created: [], dir: null };
 
     // A creation must name its mailbox to agent-mail, so the directory is established now.
-    const dir = await this.mailboxDir(name);
+    const dir = await this.mailboxDir(name, status.defaultChannel);
     if (this.stopped) return "agent-mail: stopped";
     if (dir === null) {
       return stopped(
@@ -1777,8 +1777,8 @@ export class Controller {
     // The dialogs can stay open for as long as John likes. If the session reads another mailbox
     // by now, what he confirmed was asked of the wrong one: nothing is created.
     const moved = (): string =>
-      "the mailbox directory this session reads is not the one it read when the line was typed (agent-mail's settings changed meanwhile), or it can no longer be established, or agent-mail is no longer one of 2.5 or later";
-    if ((await this.mailboxDir(name)) !== dir) {
+      "the mailbox directory or default channel this session reads changed meanwhile, or it can no longer be established, or agent-mail is no longer one of 2.5 or later";
+    if ((await this.mailboxDir(name, status.defaultChannel)) !== dir) {
       if (this.stopped) return "agent-mail: stopped";
       return stopped([`agent-mail: ${plus(missing)} ${missing.length === 1 ? "was" : "were"} not created, though you confirmed ${missing.length === 1 ? "it" : "them"}: ${moved()}.`], [], `next: ${AGAIN}; you are asked again.`);
     }
@@ -1790,7 +1790,7 @@ export class Controller {
     for (const [index, channel] of order.entries()) {
       const purpose = purposes.get(channel) as string;
       // Before each creation after the first, too: the directory and agent-mail's version are established again.
-      if (index > 0 && (await this.mailboxDir(name)) !== dir) {
+      if (index > 0 && (await this.mailboxDir(name, status.defaultChannel)) !== dir) {
         if (this.stopped) return "agent-mail: stopped";
         const rest = order.slice(index);
         return stopped([`agent-mail: ${plus(rest)} ${rest.length === 1 ? "was" : "were"} not created, though you confirmed ${rest.length === 1 ? "it" : "them"}: ${moved()}.`], created, `next: ${AGAIN}; you are asked again.`);
@@ -1843,7 +1843,7 @@ export class Controller {
       return stopped([...lines, ...(after.length > 0 ? [`not created: ${plus(after)}, which you confirmed; the same /mailbox line asks about ${after.length === 1 ? "it" : "them"} again.`] : [])], created, next, false);
     }
     // The subscriptions that follow are the session's own, by its name. They must reach the mailbox the channels were made in.
-    if (created.length > 0 && (await this.mailboxDir(name)) !== dir) {
+    if (created.length > 0 && (await this.mailboxDir(name, status.defaultChannel)) !== dir) {
       if (this.stopped) return "agent-mail: stopped";
       return stopped([`agent-mail: the line was not wired after the creation: ${moved()}.`], created, `next: ${AGAIN}.`);
     }

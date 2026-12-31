@@ -763,7 +763,7 @@ describe.skipIf(!ASKS)("/mailbox creates a channel, for real", () => {
     ]);
     expect(said.dialogs.length).toBe(2);
     expect(said.lines.slice(0, 2)).toEqual([
-      "agent-mail: +wanted was not created, though you confirmed it: the mailbox directory this session reads is not the one it read when the line was typed (agent-mail's settings changed meanwhile), or it can no longer be established, or agent-mail is no longer one of 2.5 or later.",
+      "agent-mail: +wanted was not created, though you confirmed it: the mailbox directory or default channel this session reads changed meanwhile, or it can no longer be established, or agent-mail is no longer one of 2.5 or later.",
       "wired: nothing. No channel was created, and no subscription was changed.",
     ]);
     expect(channelsIn(first)).toEqual(["+fleet"]);
@@ -786,7 +786,7 @@ describe.skipIf(!ASKS)("/mailbox creates a channel, for real", () => {
       const report = spawnSync(PROGRAM as string, ["doctor", "mover"], { env: moving, encoding: "utf8" }).stdout.split("\n");
       expect(report).toContain(`mailbox ${first}: marked with .agent-mail-mailbox-v2`);
       expect(forged.dialogs.length).toBe(2);
-      expect(forged.lines[0]).toContain("agent-mail: +wanted was not created, though you confirmed it: the mailbox directory this session reads is not the one it read when the line was typed");
+      expect(forged.lines[0]).toContain("agent-mail: +wanted was not created, though you confirmed it: the mailbox directory or default channel this session reads changed meanwhile");
       expect(channelsIn(first)).toEqual(["+fleet"]);
       expect(channelsIn(second)).toEqual(["+fleet"]);
     }
