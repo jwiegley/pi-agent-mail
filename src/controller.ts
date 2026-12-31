@@ -1810,7 +1810,9 @@ export class Controller {
       // the channel is there: either way it is read back, from the same directory.
       const state = await this.channelState(pin, name, channel);
       if (this.stopped) return "agent-mail: stopped";
-      const accepted = thrown === null && result.code === 0;
+      // Success has one exact answer and no diagnostic. An exit status alone does not prove
+      // that this run created the channel or saved the supplied purpose.
+      const accepted = thrown === null && !result.spawnError && !result.timedOut && !result.truncated && !result.aborted && result.signal === null && result.code === 0 && result.stderr === "" && result.stdout === `+${channel}\n`;
       const refusal = parseRefusal(result.stderr, name, channel);
       if (accepted && state === "there") {
         created.push(`agent-mail: created +${channel}, with the purpose: ${purpose}`);
@@ -1829,7 +1831,11 @@ export class Controller {
             `agent-mail: channel create +${channel} was accepted, but the mailbox does not show the channel afterwards; the wiring stopped there.`,
             `why: ${state === "missing" ? "the channel is not in the mailbox: it has gone again, or agent-mail did not make it" : "agent-mail did not say afterwards whether the channel is there"}`,
           ]
-        : [`agent-mail: channel create +${channel} failed; the wiring stopped there.`, `why: ${stepReason(result, refusal, name, channel, "unknown", thrown)}`, shows];
+        : [
+            `agent-mail: channel create +${channel} failed; the wiring stopped there.`,
+            `why: ${result.code === 0 && thrown === null ? "agent-mail gave no unambiguous creation answer" : stepReason(result, refusal, name, channel, "unknown", thrown)}`,
+            shows,
+          ];
       const after = order.slice(index + 1);
       const next = accepted
         ? `next: ${doctor}. Put that right, then ${AGAIN}.`

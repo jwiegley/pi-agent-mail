@@ -2433,6 +2433,27 @@ describe("/mailbox: the join line, wired by the extension", () => {
       expect(raced.subs.has("old")).toBe(true);
       expect(raced.subs.has("new")).toBe(false);
     }
+    // A zero exit with a diagnostic, wrong output, or abnormal run is no proof that this
+    // run made the channel or saved the purpose, even if the channel is now present.
+    for (const version of ["2.5.0", "2.6.0"]) {
+      for (const result of [
+        { ...ok("+new\n"), stderr: "agent-mail: +new already exists\n" },
+        ok("+other\n"),
+        { ...ok("+new\n"), truncated: true },
+        { ...ok("+new\n"), signal: "SIGTERM" },
+      ]) {
+        const w = world({ version, create: () => ({ result, made: true }) });
+        const h = harness(w.script);
+        await h.controller.start("tui");
+        const text = await h.controller.mailbox("pi !++new", john(true, "mine").ask);
+        expect(text).toContain("agent-mail: channel create +new failed; the wiring stopped there.");
+        expect(text).toContain("why: agent-mail gave no unambiguous creation answer");
+        expect(text).not.toContain("created +new, with the purpose");
+        expect(wiring(h)).toEqual([]);
+        expect(w.subs.has("old")).toBe(true);
+        expect(w.subs.has("new")).toBe(false);
+      }
+    }
     // The run failed after the channel was made (its answer could not be printed): the notice says that it exists, and to run the line again.
     const late = world({ create: () => ({ result: said("agent-mail: the output failed\n", 3), made: true }) });
     const h2 = harness(late.script);
