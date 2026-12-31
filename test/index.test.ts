@@ -667,7 +667,7 @@ describe("/mailbox and a channel that does not exist, end to end", () => {
     expect(s.log()).toBe("--purpose=Treasury work; $(id) `id` --wake\n");
     // The question and the creation name the mailbox directory the session reads, as agent-mail's doctor gave it.
     const real = realpathSync(s.dir);
-    expect(s.dirs()).toBe(["pending", "channel", "pending", "pending", "subscribe", "subscribe", "pending"].map((word) => `${real} ${word}\n`).join(""));
+    expect(s.dirs()).toBe(["pending", "pending", "channel", "pending", "pending", "subscribe", "subscribe", "pending"].map((word) => `${real} ${word}\n`).join(""));
     expect(s.subs()).toBe("treasury-fleet\n");
     s.f.emit("session_shutdown", { reason: "quit" }, s.c.ctx);
     rmSync(s.dir, { recursive: true, force: true });

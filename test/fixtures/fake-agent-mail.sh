@@ -131,15 +131,17 @@ named)
     esac
     full() {
         more=
+        fleet_pinned=false
+        if [ "$2" = fleet ]; then fleet_pinned=true; fi
         if [ -n "$FAKE_SUBS" ] && [ -s "$FAKE_SUBS" ]; then
-            more=$(sort -u "$FAKE_SUBS" | awk '{ printf ", {\"name\": \"%s\", \"unread\": 0, \"wake\": false, \"write\": false, \"pinned\": false, \"missing\": false}", $1 }')
+            more=$(sort -u "$FAKE_SUBS" | awk -v asked="$2" '{ printf ", {\"name\": \"%s\", \"unread\": 0, \"wake\": false, \"write\": false, \"pinned\": %s, \"missing\": false}", $1, ($1 == asked ? "true" : "false") }')
         fi
         if [ -n "$2" ] && [ "$2" != fleet ] && ! { [ -n "$FAKE_SUBS" ] && grep -qx -- "$2" "$FAKE_SUBS" 2>/dev/null; }; then
             gone=true
             if [ -z "$FAKE_CHANNELS" ] || grep -qx -- "$2" "$FAKE_CHANNELS" 2>/dev/null; then gone=false; fi
             more="$more, {\"name\": \"$2\", \"unread\": 0, \"wake\": false, \"write\": false, \"pinned\": true, \"missing\": $gone}"
         fi
-        printf '{"v": 1, "agent_mail": "2.6.0", "name": "%s", "host": "hera", "paused": false, "direct": 0, "broadcast": 0, "channels": [{"name": "fleet", "unread": 0, "wake": false, "write": false, "pinned": false, "missing": false}%s], "write_targets": [], "default_channel": "fleet", "ring": null, "last_delivery": null}\n' "$1" "$more"
+        printf '{"v": 1, "agent_mail": "2.6.0", "name": "%s", "host": "hera", "paused": false, "direct": 0, "broadcast": 0, "channels": [{"name": "fleet", "unread": 0, "wake": false, "write": false, "pinned": %s, "missing": false}%s], "write_targets": [], "default_channel": "fleet", "ring": null, "last_delivery": null}\n' "$1" "$fleet_pinned" "$more"
     }
     case "$1 $2" in
     "pending --format")
