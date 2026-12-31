@@ -451,6 +451,9 @@ describe("parseStatus in strict mode", () => {
       s.channels[0].missing = true;
       s.channels[0].unread = 0;
     }))).toBe("invalid");
+    expect(read(withChange((s) => (s.write_targets = [])))).toBe("invalid");
+    expect(read(withChange((s) => (s.write_targets = ["nix-config", "fleet"])))).toBe("invalid");
+    expect(read(withChange((s) => (s.write_targets = ["nix-config", "nix-config"])))).toBe("invalid");
     expect(read(withChange((s) => (s.ring = null)))).toBe("invalid");
     expect(read(withChange((s) => (s.ring.direct = 0)))).toBe("invalid");
     expect(read(withChange((s) => (s.ring.error = "internal_error")))).toBe("invalid");

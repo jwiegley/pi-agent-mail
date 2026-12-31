@@ -104,7 +104,7 @@ a line that looks like one anywhere), nothing on standard error, and an ending a
 wrote nothing to standard error, names an agent-mail of 2.5 or later and ended as such an answer
 ends, and agent-mail's refusal of a name only from a run that ended as its refusals end. An answer in
 JSON that names a key twice is no answer, nor is one that contradicts itself: a missing channel
-with unread posts, a ring at odds with the direct or wake-channel counts, an asked channel that
+with unread posts, write targets at odds with channel write flags, a ring at odds with the direct or wake-channel counts, an asked channel that
 is not listed as pinned, a refusal with more than a refusal's five keys, a status or a channel
 record with a key agent-mail does not write. The first
 unclear answer ends the asking: no further channel is asked about. Initial, recovery, and pinned

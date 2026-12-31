@@ -408,6 +408,10 @@ export function parseStatus(text: string, { strict = false } = {}): StatusResult
       lastDelivery: lastDelivery(value.last_delivery, strict),
     };
     if (strict) {
+      const writes = new Set(status.channels.filter((channel) => channel.write).map((channel) => channel.name));
+      if (status.writeTargets.length !== writes.size || status.writeTargets.some((name) => !writes.delete(name))) {
+        refuse("write targets disagree with the channel subscriptions");
+      }
       // pending reports the ring and the counts from the same scan. A channel lost between
       // the scan and the channel check can be listed as missing while its posts still ring.
       const wakePosts = status.channels.reduce((sum, channel) => sum + (channel.wake ? channel.unread : 0), 0);

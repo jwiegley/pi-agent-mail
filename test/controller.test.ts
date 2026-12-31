@@ -23,7 +23,7 @@ function status(change: Record<string, unknown> = {}) {
     ...change,
   };
   const channel = answer.channels.reduce((n, sub) => n + (sub.wake ? sub.unread : 0), 0);
-  return { ...answer, ring: answer.direct || channel ? { direct: answer.direct, channel, digest: "0123456789ab" } : null, ...change };
+  return { ...answer, write_targets: answer.channels.filter((sub) => sub.write).map((sub) => sub.name).sort(), ring: answer.direct || channel ? { direct: answer.direct, channel, digest: "0123456789ab" } : null, ...change };
 }
 
 const ok = (stdout: string, code = 0): RunResult => ({
@@ -2200,6 +2200,8 @@ describe("/mailbox: the join line, wired by the extension", () => {
       () => json(status({ agent_mail: "2.6.0", channels: [{ name: "there", unread: 3, wake: false, write: false, pinned: true, missing: true }] })),
       () => json(status({ agent_mail: "2.6.0", channels: [{ name: "there", unread: 0, wake: false, write: false, pinned: false, missing: true }] })),
       () => json({ v: 1, agent_mail: "2.6.0", name: "pi", error: "bad_setting", problem: "--channels is ['there']; the channel name 'there' is reserved", channels: [{ name: "there", unread: 0, wake: false, write: false, pinned: true, missing: false }] }, 1),
+      // A missing channel cannot simultaneously be an unmarked write target.
+      () => json(status({ agent_mail: "2.6.0", channels: [{ name: "there", unread: 0, wake: false, write: false, pinned: true, missing: true }], write_targets: ["there"] })),
       // The scan saw a post, but the channel could not be reopened. Zero unread and one ring disagree.
       () => json(status({ agent_mail: "2.6.0", channels: [{ name: "there", unread: 0, wake: true, write: false, pinned: true, missing: true }], ring: { digest: "0123456789ab", direct: 0, channel: 1 } })),
       // A record, or an answer, with a key agent-mail does not write.
@@ -2737,7 +2739,12 @@ describe("/mailbox: the join line, wired by the extension", () => {
   });
 
   test("an unclear pinned refresh leaves confirmed creations in place but changes no subscription", async () => {
-    for (const unclear of [withTraceback(json(status({ channels: CHANNELS }))), ok("", 1)]) {
+    for (const unclear of [
+      withTraceback(json(status({ channels: CHANNELS }))),
+      ok("", 1),
+      // An omitted subscription cannot simultaneously be an active write target.
+      json(status({ channels: CHANNELS.filter((channel) => channel.name !== "old"), write_targets: ["old"] })),
+    ]) {
       const w = world();
       const h = harness((args) => (args.join(" ") === "--dir=/m pending pi --format json" ? unclear : w.script(args)));
       await h.controller.start("tui");
